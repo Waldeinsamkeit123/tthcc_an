@@ -188,6 +188,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-branch", default=None, help="Event-weight branch. Defaults to study.weight_branch from config.")
     parser.add_argument("--disable-event-weights", action="store_true")
     parser.add_argument("--skip-plots", action="store_true")
+    parser.add_argument("--topw-phase", choices=("calibrate", "evaluate"), default="calibrate")
+    parser.add_argument("--topw-calibration", default=None,
+                        help="Frozen x_discriminator_calibration.json from the Top/W first pass.")
+    parser.add_argument("--topw-max-events-per-file", type=int, default=None,
+                        help="Bounded Top/W smoke test only; must match between passes.")
     parser.add_argument(
         "--export-chunk",
         default=None,
@@ -1643,6 +1648,13 @@ def main() -> None:
         raise ValueError("--export-chunk and --plot-input cannot be used at the same time.")
     if args.merge_chunks and args.plot_input:
         raise ValueError("--merge-chunks and --plot-input cannot be used at the same time.")
+
+    from tthcc_an.boosted_higgs_tagger_study.config import load_boosted_config_payload
+    if load_boosted_config_payload(args.config).get("study", {}).get("topw_comparison", {}).get("enabled"):
+        from tthcc_an.boosted_higgs_tagger_study.topw_workflow import run_topw
+        result = run_topw(args)
+        print("Top/W denominator comparison finished:", result)
+        return
 
     if args.export_chunk:
         payload = run_export_chunk(args)

@@ -35,6 +35,8 @@ from tthcc_an.nn_study.plotting import (
 )
 from tthcc_an.nn_study.qcd_score_scan import run_qcd_score_scan
 from tthcc_an.nn_study.qcd_data_mc import run_qcd_data_mc
+from tthcc_an.nn_study.qcd_process_diagnostics import run_qcd_process_diagnostics
+from tthcc_an.nn_study.tthz_process_diagnostics import run_tthz_process_diagnostics
 from tthcc_an.nn_study.regressed_mass_fine_binning import (
     prepare_data_cache,
     run_regressed_mass_fine_binning,
@@ -61,6 +63,8 @@ PLOT_CHOICES = (
     "qcd-veto-conditional",
     "qcd-score-scan",
     "qcd-data-mc",
+    "qcd-process-diagnostics",
+    "tthz-process-diagnostics",
     "regressed-mass-fine-binning",
     "regressed-mass-mcstat",
     "tthz-qcd-discriminant",
@@ -102,11 +106,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--data-blinding", choices=("sidebands", "unblinded"), default=None,
-                        help="qcd-data-mc only; defaults to sidebands.")
+                        help="Score Data/MC diagnostics only; defaults to sidebands.")
     parser.add_argument("--allow-unblinded-data", action="store_true",
                         help="Explicitly confirm collaboration authorization for private unblinded qcd-data-mc outputs.")
     parser.add_argument("--qcd-data-mc-selection", choices=("baseline", "tthz", "both"), default=None)
     parser.add_argument("--refresh-qcd-data-cache", action="store_true")
+    parser.add_argument("--qcd-process-mc-only", action="store_true",
+                        help="qcd-process-diagnostics only: baseline MC shapes/tables without data access.")
+    parser.add_argument("--tthz-process-mc-only", action="store_true",
+                        help="tthz-process-diagnostics only: MC shapes/tables without data access.")
+    parser.add_argument("--refresh-tthz-data-cache", action="store_true",
+                        help="Explicitly read real-data ROOT branches to prepare/refresh the separate ttHZ histogram cache.")
     cache_mode = parser.add_mutually_exclusive_group()
     cache_mode.add_argument(
         "--prepare-cache",
@@ -407,6 +417,38 @@ def _prepare_cache(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    if args.only and "tthz-process-diagnostics" in args.only:
+        if args.only != ["tthz-process-diagnostics"] or not args.from_cache:
+            raise ValueError("tthz-process-diagnostics requires --from-cache and a separate --only mode.")
+        if (args.selection is not None or args.mass_sculpting_score is not None or args.force
+                or args.qcd_data_mc_selection is not None or args.refresh_qcd_data_cache or args.qcd_process_mc_only):
+            raise ValueError("ttHZ diagnostics require baseline selection and dedicated ttHZ cache options.")
+        if args.tthz_process_mc_only and (args.data_blinding is not None or args.allow_unblinded_data or args.refresh_tthz_data_cache):
+            raise ValueError("MC-only ttHZ diagnostics do not accept data options.")
+        config = _load_config(args, discover_sample_files=False)
+        return run_tthz_process_diagnostics(
+            config=config, mc_cache_path=resolve_cache_path(config, args.cache_path),
+            blinding=args.data_blinding or "sidebands", allow_unblinded=args.allow_unblinded_data,
+            mc_only=args.tthz_process_mc_only, refresh_data_cache=args.refresh_tthz_data_cache,
+        )
+    if args.tthz_process_mc_only or args.refresh_tthz_data_cache:
+        raise ValueError("ttHZ data/cache options require --only tthz-process-diagnostics.")
+    if args.only and "qcd-process-diagnostics" in args.only:
+        if args.only != ["qcd-process-diagnostics"] or not args.from_cache:
+            raise ValueError("qcd-process-diagnostics requires --from-cache and a separate --only mode.")
+        if (args.selection is not None or args.mass_sculpting_score is not None or args.force
+                or args.qcd_data_mc_selection is not None or args.refresh_qcd_data_cache):
+            raise ValueError("Process diagnostics require baseline selection and existing caches; prepare data via qcd-data-mc.")
+        if args.qcd_process_mc_only and (args.data_blinding is not None or args.allow_unblinded_data):
+            raise ValueError("MC-only diagnostics do not accept data-blinding options.")
+        config = _load_config(args, discover_sample_files=False)
+        return run_qcd_process_diagnostics(
+            config=config, mc_cache_path=resolve_cache_path(config, args.cache_path),
+            blinding=args.data_blinding or "sidebands", allow_unblinded=args.allow_unblinded_data,
+            mc_only=args.qcd_process_mc_only,
+        )
+    if args.qcd_process_mc_only:
+        raise ValueError("--qcd-process-mc-only requires --only qcd-process-diagnostics.")
     if args.only and "qcd-data-mc" in args.only:
         if args.only != ["qcd-data-mc"] or not args.from_cache:
             raise ValueError("qcd-data-mc requires --from-cache and must run as a separate --only mode.")
@@ -1330,8 +1372,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> None:
     args = _build_parser().parse_args()
     summary = run(args)
-    if summary.get("operation") == "qcd-data-mc":
-        print("QCD Data/MC diagnostic finished (MC cache + dedicated data histogram cache).")
+    if summary.get("operation") in {"qcd-data-mc", "qcd-process-diagnostics", "tthz-process-diagnostics"}:
+        print(f"{summary['operation']} finished; see summaries for data availability and selection.")
         for path in summary["plots"]:
             print(f"Plot: {path}")
         for path in summary["summaries"]:

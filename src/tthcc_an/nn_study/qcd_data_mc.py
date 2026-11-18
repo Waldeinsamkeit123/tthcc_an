@@ -120,13 +120,32 @@ def _selection_masks(tthz, mass, options, blinding):
     return {"baseline": baseline, tag: baseline & np.isfinite(tthz) & (tthz >= threshold)}
 
 
-def _histogram(score, weights, edges):
+def _tthz_contexts(qcd, options):
+    contexts = {"baseline": np.ones(qcd.shape, dtype=bool)}
+    cut = options["tthz_process_diagnostics"]["conditional_qcd_cut"]
+    if cut is not None:
+        tag = "qcd_lt_" + f"{cut:g}".replace(".", "p")
+        contexts[tag] = np.isfinite(qcd) & (qcd < cut)
+    return contexts
+
+
+def _data_score_masks(tthz, mass, qcd, options, blinding, score_name):
+    masks = _selection_masks(tthz, mass, options, blinding)
+    if score_name == "qcd":
+        return masks
+    return {name: mask & masks["baseline"] for name, mask in _tthz_contexts(qcd, options).items()}
+
+
+def _histogram(score, weights, edges, *, logarithmic=True):
     if not np.all(np.isfinite(weights)):
         raise ValueError("Non-finite event weights cannot be histogrammed.")
     finite = np.isfinite(score)
     positive = finite & (score > 0)
     logscore = np.full(score.shape, np.nan)
     logscore[positive] = np.log10(score[positive])
+    if not logarithmic:
+        logscore = score
+        positive = finite
     masks = {
         "zero": finite & (score == 0), "negative": finite & (score < 0),
         "nonfinite": ~finite, "underflow": positive & (logscore < edges[0]),
@@ -209,7 +228,11 @@ def _read_data_file(job):
         }
 
 
-def _data_histograms(config, options, edges, blinding, path, refresh):
+def _data_histograms(config, options, edges, blinding, path, refresh, *, cache_only=False, score_name="qcd"):
+    if score_name not in {"qcd", "ttHZ"}:
+        raise ValueError("Unsupported data histogram score.")
+    if cache_only and (refresh or not path.is_file()):
+        raise FileNotFoundError("A matching QCD data histogram cache is required; ROOT reading is disabled.")
     trigger = _trigger_definition(config, options)
     jobs = []
     digest = hashlib.sha256()
@@ -232,14 +255,22 @@ def _data_histograms(config, options, edges, blinding, path, refresh):
         "blind_mass_range": options["blind_mass_range"],
         "tthz_threshold": options["tthz_threshold"],
     }
+    if score_name == "ttHZ":
+        definition.pop("log10_bin_edges")
+        definition.pop("tthz_threshold")
+        definition.update({"score_branch": "score_ttHZ", "score_bin_edges": edges.tolist(),
+                           "conditional_qcd_cut": options["tthz_process_diagnostics"]["conditional_qcd_cut"]})
     if path.exists() and not refresh:
         cached = json.loads(path.read_text())
         if cached["definition"] != definition:
-            raise ValueError("QCD data histogram cache inputs/settings changed; use --refresh-qcd-data-cache.")
+            flag = "--refresh-qcd-data-cache" if score_name == "qcd" else "--refresh-tthz-data-cache"
+            raise ValueError(f"QCD data histogram cache inputs/settings changed; use {flag}.")
         return cached
+    if cache_only:
+        raise FileNotFoundError("QCD data histogram cache disappeared; ROOT reading is disabled.")
     empty = np.array([], dtype=float)
-    labels = _selection_masks(empty, empty, options, blinding)
-    histograms = {name: _histogram(empty, empty, edges) for name in labels}
+    labels = _data_score_masks(empty, empty, empty, options, blinding, score_name)
+    histograms = {name: _histogram(empty, empty, edges, logarithmic=score_name == "qcd") for name in labels}
     seen = {}
     duplicates = {stream: 0 for stream in options["data_samples"]}
     valid_files = {stream: 0 for stream in options["data_samples"]}
@@ -262,10 +293,12 @@ def _data_histograms(config, options, edges, blinding, path, refresh):
                         duplicates[stream] += 1
                     else:
                         seen[key] = stream
-                score = np.asarray(arrays["score_qcd"][keep], dtype=float)
-                masks = _selection_masks(arrays["score_ttHZ"][keep], arrays[MASS][keep], options, blinding)
+                score = np.asarray(arrays["score_" + score_name][keep], dtype=float)
+                masks = _data_score_masks(arrays["score_ttHZ"][keep], arrays[MASS][keep],
+                                          arrays["score_qcd"][keep], options, blinding, score_name)
                 for name, mask in masks.items():
-                    _add_histograms(histograms[name], _histogram(score[mask], np.ones(np.sum(mask)), edges))
+                    _add_histograms(histograms[name], _histogram(score[mask], np.ones(np.sum(mask)), edges,
+                                                                logarithmic=score_name == "qcd"))
             if index % 1000 == 0:
                 print(f"  {blinding}: {index}/{len(jobs)} data files checked", flush=True)
     if not all(valid_files.values()):
@@ -340,13 +373,14 @@ def _nullable(values):
     return [float(value) if np.isfinite(value) else None for value in values]
 
 
-def _plot(path, summary, config):
+def _plot(path, summary, config, *, process_curves=None):
     _setup_style()
     plt.style.use(hep.style.CMS)
     plt.rcParams.update({"font.size": 12})
     fig, (ax, ratio_ax) = plt.subplots(2, 1, sharex=True, figsize=(9, 7.5), dpi=150,
                                      gridspec_kw={"height_ratios": [3, 1.3], "hspace": 0.06})
-    edges = np.asarray(summary["log10_bin_edges"])
+    linear = "score_bin_edges" in summary
+    edges = np.asarray(summary["score_bin_edges"] if linear else summary["log10_bin_edges"])
     centers = (edges[:-1] + edges[1:]) / 2
     data = np.asarray(summary["data_counts"])
     ax.errorbar(centers, data, yerr=np.sqrt(data), fmt="o", color="black", markersize=3, label="Data", zorder=6)
@@ -372,18 +406,24 @@ def _plot(path, summary, config):
             high = np.where(valid, 1 + relative, np.nan)
             ratio_ax.fill_between(edges, np.r_[low, low[-1]], np.r_[high, high[-1]], step="post",
                                   color="gray", alpha=0.25)
+    if process_curves is not None:
+        for curve in process_curves:
+            prediction = np.asarray(curve["sumw"])
+            ax.stairs(np.where(prediction > 0, prediction, np.nan), edges,
+                      color=curve["color"], label=curve["label"], linewidth=1.0, linestyle="--")
+            upper_max = max(upper_max, float(np.max(prediction)))
     for cut in summary["reference_thresholds"]:
-        x = np.log10(cut)
+        x = cut if linear else np.log10(cut)
         for axis in (ax, ratio_ax):
             axis.axvline(x, color="0.5", linestyle=":", linewidth=0.8)
         ax.text(x, 0.52, f"{cut:g}", rotation=90, transform=ax.get_xaxis_transform(),
                 ha="right", va="bottom", fontsize=8, color="0.4")
     ax.set_yscale("log")
     ax.set_ylim(0.1, upper_max * 50)
-    ax.set_ylabel("Events / log$_{10}$ score bin")
-    ax.legend(loc="upper right", ncol=2, fontsize=10, frameon=False)
+    ax.set_ylabel("Events / score bin" if linear else "Events / log$_{10}$ score bin")
+    ax.legend(loc="upper right", ncol=2, fontsize=10 if process_curves is None else 8, frameon=False)
     ax.text(0.02, 0.97, summary["selection_label"] + "\n" + summary["mass_selection_label"]
-            + "\nIncomplete MC prediction; no QCD cut", transform=ax.transAxes,
+            + "\nIncomplete MC prediction; " + summary.get("score_selection_label", "no QCD cut"), transform=ax.transAxes,
             va="top", fontsize=10)
     hep.cms.label(data=True, llabel="Internal", ax=ax, year=config.year,
                   lumi=f"{summary['luminosity_fb']:g}", com=config.energy_tev, fontsize=15)
@@ -391,7 +431,7 @@ def _plot(path, summary, config):
     ratio_ax.set_yscale("log")
     ratio_ax.set_ylim(min([0.3, *ratio_positive]) / 2, max([3.0, *ratio_positive]) * 2)
     ratio_ax.set_ylabel("Data / MC")
-    ratio_ax.set_xlabel(r"$\log_{10}(\mathrm{score}_{qcd})$")
+    ratio_ax.set_xlabel("score_ttHZ" if linear else r"$\log_{10}(\mathrm{score}_{qcd})$")
     ratio_ax.set_xlim(edges[0], edges[-1])
     fig.subplots_adjust(left=0.13, right=0.97, bottom=0.11, top=0.90)
     _save(fig, path)

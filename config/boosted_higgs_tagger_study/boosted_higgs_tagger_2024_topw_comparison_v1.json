@@ -1,0 +1,35 @@
+{
+  "extends": "boosted_higgs_tagger_2024_v3_nonhiggs_wp.json",
+  "normalization": {
+    "gen_sumw_file": "/eos/user/h/hanw/ttHcc/pepper_data/2024/FatJet_Tagging/add_nonttbarmatch/gen_sumws.json"
+  },
+  "study": {
+    "input_location": "/eos/user/h/hanw/ttHcc/pepper_data/2024/FatJet_Tagging/add_nonttbarmatch_event",
+    "sample_file_pattern": "{input_location}/{name}/*.root",
+    "outdir": "outputs/boosted_higgs_tagger_study_2024_topw_comparison_v1",
+    "topw_comparison": {
+      "enabled": true,
+      "grid_points": 10001,
+      "targets": [0.001, 0.005, 0.01, 0.02, 0.05],
+      "y_split": 0.80,
+      "historical_threshold": 0.843,
+      "score_bins": 100,
+      "mass_edges": [50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150, 155, 160, 165, 170, 175, 180, 185, 190, 195, 200],
+      "pt_edges": [300, 400, 500, 600, 800, 1000, 1500, 2000, 3000],
+      "low_neff": 10,
+      "reference_summary": "outputs/boosted_higgs_tagger_study_2024_v3_nonhiggs_wp/summaries/boosted_higgs_tagger_wp_comparison.json",
+      "audit_notes": [
+        "User confirmed FatJet_Tagging as the production root on 2026-11-16; only this independent config relocates inherited input and gen_sumw paths.",
+        "Same-named production found under pepper_data/2024/FatJet_Tagging; all 45 relocated gen_sumw values match v3 summary.",
+        "Five relocated ROOT files inspected, <=200 events each: all ten required score branches present; Cutnames end at HasBoostObjects; jets below D0=0.843 present.",
+        "Xqq > 1 found in representative ROOT (up to 1.3095703125), despite local Nano probability documentation. Common-valid comparisons reject individual raw inputs outside [0,1], without clipping/renormalization.",
+        "Local CMSSW_15_0_17 jetsAK8_cff.py maps these branches to distinct V03 mass-decorrelated prob outputs. Exact original deployed model provenance remains unverified.",
+        "WvsQCD is a constructed ratio; withMass*vsQCD and massCorr* are not denominator probabilities. None are read as inputs.",
+        "TT/TTBB representative Cutnames contain no RemoveTTbbOverlap; current Pepper call is commented. Sample mixture overlap remains unresolved.",
+        "TTH-HtoNon2B representative file records RemoveTTHOverlap; current implementation normally removes bb/cc but tthnonbb_keep_cc can change this. Original production setting unverified.",
+        "Relative score comparison uses the unchanged v3 sample mixture. Physical normalization and mistag composition require overlap/provenance confirmation.",
+        "Thad and Tall are the explicitly saved branch sums only; no claim to reproduce a BTV TopbW aggregate or all model top classes."
+      ]
+    }
+  }
+}

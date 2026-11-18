@@ -75,6 +75,15 @@ def resolve_output_dir(
     return str((Path(repo_root) / configured).resolve())
 
 
+def sample_file_patterns(entry: dict[str, Any], study: dict[str, Any]) -> list[str]:
+    if "sample_file_pattern" not in study:
+        return list(entry["files"])
+    return [str(study["sample_file_pattern"]).format(
+        input_location=study["input_location"], name=entry["name"],
+        dataset=entry.get("dataset", entry["name"]),
+    )]
+
+
 def load_study_config(
     path: str | Path,
     max_files_per_sample: int | None,
@@ -87,7 +96,7 @@ def load_study_config(
 
     samples: list[SampleConfig] = []
     for entry in samples_raw:
-        files = expand_file_patterns(list(entry["files"]))
+        files = expand_file_patterns(sample_file_patterns(entry, payload.get("study", {})))
         if max_files_per_sample is not None:
             files = files[:max_files_per_sample]
         name = str(entry["name"])

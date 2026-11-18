@@ -47,6 +47,17 @@
     "xsec_file": "/afs/cern.ch/user/h/hanw/pepper/pepper-tth/data/crosssections_run3.json",
     "data_workers": 8,
     "private_eos_mgm": "root://eoshome-h.cern.ch",
+    "process_diagnostics": {
+      "qcd_thresholds": [0.01, 0.05, 0.095, 0.15, 0.255],
+      "score_bins": 50
+    },
+    "tthz_process_diagnostics": {
+      "thresholds": [0.20, 0.30, 0.40, 0.50, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
+      "shape_thresholds": [0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90],
+      "score_bins": 50,
+      "qcd_shape_bins": 100,
+      "conditional_qcd_cut": 0.01
+    },
     "weight_provenance": "V5 process applying_weights=True: signed stored weight includes BFragWeight, PileupReweighting, HFTaggingSFs and TriggerSFs where configured; MC luminosity factors are applied only at histogram normalization.",
     "correction_limitations": [
       "Stored cumulative weight cannot be decomposed into individual SFs in the slim MC cache.",

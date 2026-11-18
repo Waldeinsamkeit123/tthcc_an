@@ -719,6 +719,173 @@ python scripts/submit_boosted_higgs_tagger_condor.py \
   --submit
 ~~~
 
+## GlobalParT3 Top/W Denominator Comparison
+
+The independent config is
+`config/boosted_higgs_tagger_study/boosted_higgs_tagger_2024_topw_comparison_v1.json`.
+It inherits the v3 45 datasets, normalization, truth codes and all-jet candidate
+selection: pT >=300 GeV, |eta| <=2.4, open 50<msoftdrop<200 GeV. The fixed
+y=Xbb/(Xbb+Xcc) split remains 0.80. No new nominal selection is installed.
+
+With H=Xbb+Xcc, Q=QCD, W=Xcs+Xqq, Thad=TopbWqq+TopbWq and
+Tlep=TopbWev+TopbWmv+TopbWtauhv, the six scores are:
+
+| Score | Formula |
+| --- | --- |
+| D0 | H/(H+Q) |
+| D_Tqq | H/(H+Q+TopbWqq) |
+| D_Thad | H/(H+Q+Thad) |
+| D_W | H/(H+Q+W) |
+| D_ThadW | H/(H+Q+Thad+W) |
+| D_TallW | H/(H+Q+Thad+Tlep+W) |
+
+Only the ten raw `FatJet_globalParT3_*` probability fields are read for these
+scores; WvsQCD, withMass discriminators and regression corrections are excluded.
+All fields must exist. Missing fields fail with an audit report, never zero
+substitution. Nonfinite, negative and >1 inputs are counted with raw/abs-weight/
+signed statistics and excluded from a shared common-valid population. H+Q=0
+is undefined; H=0,Q>0 gives D=0 but undefined y and is excluded from common
+region comparisons. No sum-to-one requirement is imposed on this subset.
+D0 is recalculated on the identical common population. Legacy D0-only validity
+and the fixed D0>=0.843 baseline are also tabulated separately for regression.
+
+### Audit And Input Availability
+
+On 2026-11-16 the inherited `2024/add_nonttbarmatch_event` and gen-sumw paths
+were absent. Same-named directories were found under `2024/FatJet_Tagging/`;
+all 45 gen-sumw values match the v3 summary. The user subsequently confirmed
+FatJet_Tagging as the production root. The independent config now uses
+`study.input_location` and `study.sample_file_pattern` for all inherited samples,
+and overrides only the gen-sumw path. Local and Condor discovery share this
+template; chunk manifests retain explicit file subsets. Historical v3 paths and
+configuration are unchanged. A bounded smoke explicitly used
+five relocated files, <=200 events per file; this is not a full v3 reproduction.
+
+The five files contain all ten fields and record cuts ending at HasBoostObjects,
+with jets below D0=0.843. Thus no such tag preselection was seen in these files;
+this does not establish an unbiased baseline for every production file. Local
+CMSSW_15_0_17 `PhysicsTools/NanoAOD/python/jetsAK8_cff.py` maps the fields to
+distinct mass-decorrelated V03 outputs named in
+`RecoBTag/ONNXRuntime/python/pfGlobalParticleTransformerAK8_cff.py`. Exact original
+deployment provenance is unverified. Xqq above one (up to 1.3095703125) was
+observed, despite that documentation, and is explicitly excluded/reported.
+An additional event-level check of the same TTto4Q/QCD representative files
+found 186/200 and 195/200 events respectively with no FatJet satisfying
+D0>=0.843, ruling out that particular event preselection in those two files.
+No renormalization or clipping is used to conceal the discrepancy. The explicit
+top sums here do not claim to reproduce an unspecified BTV TopbW aggregate or
+all top classes of the model.
+
+TT and TTBB sampled Cutnames contain no RemoveTTbbOverlap; the current Pepper
+call is commented. TTH-HtoNon2B records RemoveTTHOverlap, whose current function
+normally removes cc/bb but can be changed by `tthnonbb_keep_cc`; the production
+setting is unverified. The existing sample mix is preserved. Relative score
+results therefore retain unresolved normalization/composition limitations.
+Metrics use the unchanged `lumi_fb*xsec_fb/gen_sumw * abs(raw event weight)`;
+luminosity is in fb^-1 and repository xsecs in fb, with no additional pb factor.
+Signed bookkeeping is retained; abs-weight yields are not final Data/MC predictions.
+
+### Two-Pass Cache And Batch Workflow
+
+The first pass (`--topw-phase calibrate`, default) fills bounded additive
+score/group/region histograms. The 10001-point default grid refines the old
+0.001 grid to 0.0001. Inclusive `>=` cuts include all ties; each target uses
+the loosest executable grid cut with achieved mistag <= target. Efficiencies
+are measured at actual cuts, not interpolated. Targets are 0.1/0.5/1/2/5%.
+Matching to the historical D0 achieved mistag and Hcc acceptance reports lower
+and upper executable grid envelopes and their residuals. This is grid matching,
+not an exact unbinned quantile. A reject-all threshold above one is explicitly
+reported if ties at one prevent a nonempty cut satisfying a target.
+
+The second pass (`--topw-phase evaluate`) reads the same file population with
+the frozen calibration JSON. Batches retain complete events and directly
+evaluate every selected cut, accumulating four event states (Hcc only, Hbb
+only, both, neither), each weighted once. Identity is sample+resolved file+entry
+offset, never the possibly repeated stored event number. The event baseline
+has >=1 common-valid candidate. Paired D0/new-score migrations are evaluated
+on the same jets. Per-denominator-term migrations at the common historical
+numeric threshold are separately labelled diagnostics, not newly calibrated WPs.
+
+New compressed `topw_v1` chunks contain only additive statistics and source
+fingerprints (path/sample/process/size/mtime/normalization). No full jet arrays
+are cached. Merge rejects duplicate files, incompatible definitions/cuts and
+changed normalizations. Final evaluation merge requires exactly the calibration
+file set and fingerprints. Frozen calibration content is hashed. Old v3 payloads
+cannot supply the new probabilities; old payload/plot-only behavior is unchanged.
+`calibration_input.npz` redraws calibration plots; `plot_input.npz` redraws
+evaluation plots without ROOT reading. Keep the calibration JSON alongside both.
+
+With the confirmed FatJet_Tagging paths:
+
+```bash
+source /cvmfs/sft.cern.ch/lcg/views/LCG_108/x86_64-el9-gcc15-opt/setup.sh
+cfg=config/boosted_higgs_tagger_study/boosted_higgs_tagger_2024_topw_comparison_v1.json
+out=outputs/boosted_higgs_tagger_study_2024_topw_comparison_v1
+
+# Bounded independent smoke (these flags must match between both passes).
+python scripts/run_boosted_higgs_tagger_study.py --config "$cfg" \
+  --outdir "$out/smoke" --max-files-per-sample 1 --topw-max-events-per-file 200 --skip-plots
+python scripts/run_boosted_higgs_tagger_study.py --config "$cfg" \
+  --outdir "$out/smoke" --max-files-per-sample 1 --topw-max-events-per-file 200 --skip-plots \
+  --topw-phase evaluate --topw-calibration "$out/smoke/summaries/x_discriminator_calibration.json"
+
+# Generate first-pass Condor files; no submission without an explicit --submit.
+python scripts/submit_boosted_higgs_tagger_condor.py --config "$cfg" \
+  --workflow-mode chunked --files-per-chunk 20 \
+  --condor-dir condor/boosted_topw_calibrate_v1 --request-memory "8 GB" \
+  --merge-request-memory "24 GB" -- --topw-phase calibrate
+
+# If merging manually after first-pass chunks finish:
+python scripts/run_boosted_higgs_tagger_study.py --config "$cfg" \
+  --merge-chunks 'condor/boosted_topw_calibrate_v1/chunk_outputs/*.npz'
+
+# Only after first-pass merge creates the frozen calibration JSON:
+python scripts/submit_boosted_higgs_tagger_condor.py --config "$cfg" \
+  --workflow-mode chunked --files-per-chunk 20 \
+  --condor-dir condor/boosted_topw_evaluate_v1 --request-memory "8 GB" \
+  --merge-request-memory "24 GB" -- --topw-phase evaluate \
+  --topw-calibration "$out/summaries/x_discriminator_calibration.json"
+python scripts/run_boosted_higgs_tagger_study.py --config "$cfg" \
+  --merge-chunks 'condor/boosted_topw_evaluate_v1/chunk_outputs/*.npz' \
+  --topw-calibration "$out/summaries/x_discriminator_calibration.json"
+
+# Cache-only redraws; no original file discovery/opening.
+python scripts/run_boosted_higgs_tagger_study.py --config "$cfg" --plot-only \
+  --plot-input "$out/calibration_input.npz"
+python scripts/run_boosted_higgs_tagger_study.py --config "$cfg" --plot-only \
+  --plot-input "$out/plot_input.npz" \
+  --topw-calibration "$out/summaries/x_discriminator_calibration.json"
+```
+
+Local complete runs use the same two commands without --export-chunk/--merge-chunks
+and without the smoke limits. No Condor submission or full production was run
+while implementing this study.
+
+### Comparison Outputs And Interpretation
+
+Tables: `x_discriminator_wp_comparison.csv`,
+`x_discriminator_fixed_hcc_comparison.csv`, `x_discriminator_event_comparison.csv`,
+`x_discriminator_migration.csv` under tables/. Calibration writes threshold
+rows first; evaluation replaces them with detailed group/region statistics.
+Summaries: `x_discriminator_branch_audit.json`,
+`x_discriminator_comparison.{json,txt}`, and the frozen
+`x_discriminator_calibration.json`. Phase/settings/source and common-valid vs
+legacy-D0 regression are recorded. Binned mass/pT moments and low-Neff coordinates
+are saved in evaluation JSON and NPZ; flows and index order are documented there.
+
+PNG output is under `plots/x_discriminator_comparison/`: truth/process shape
+overlays, process yields, three ROC comparisons with 1/2% markers, WP efficiency
+and fixed-Hcc background comparisons, D0-vs-D_ThadW correlation/migrations,
+D0 and D_ThadW strategy planes at 2%, mass sculpting in x-only/Hcc/Hbb regions,
+and pT dependence at fixed global WPs. Mass compares D0/D_ThadW/D_TallW at
+1/2%, 50-200 GeV, with a baseline and normalized cut/baseline ratio. No regressed
+mass is required. Pure-Higgs combined ROC uses the inherited physical mixture,
+not equal class weights. Displayed ROC/AUC and 2D densities are binned/grid
+approximations; evaluation region/event counts are exact at chosen cuts.
+Neff=sumw^2/sumw2 <10 is a diagnostic warning; zero passing MC does not prove
+zero physical background. No independent-jet Bernoulli error or bootstrap is
+claimed because jets from one event are correlated. No new nominal is selected.
+
 ## Outputs
 
 For a standard run, the output directory contains:
@@ -1243,6 +1410,139 @@ ParkingHH directory in 0L, and an empty 1L events directory. One 0L data file
 contained all three native scores; their sum differed from one by at most
 `7.45e-8` in its 28 events. MC truth/sample schema and 1L scores still require
 validation once those productions are available.
+
+### V5 ttHZ process diagnostics
+
+`--only tthz-process-diagnostics` complements the QCD process study with strict
+`score_ttHZ > threshold` scans. It uses the same source-aware exclusive process
+groups, signed physical weights, TT stitching, Data overlap audit and private
+output safeguards. Neither the nominal selection nor V4/1L studies change.
+
+```bash
+# MC only: no data ROOT/cache/trigger access.
+python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_0l_v5.json --from-cache --only tthz-process-diagnostics --tthz-process-mc-only
+
+# Cached Data/MC with identical mass sidebands for Data and MC.
+python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_0l_v5.json --from-cache --only tthz-process-diagnostics --data-blinding sidebands
+
+# Authorized private unblinding, using an existing matching ttHZ data cache.
+python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_0l_v5.json --from-cache --only tthz-process-diagnostics --data-blinding unblinded --allow-unblinded-data
+```
+
+For the first Data/MC run (or after source/binning changes), explicitly append
+`--refresh-tthz-data-cache` to the matching blinded or authorized unblinded
+command. This reads only the necessary real-data branches and also generates
+the diagnostic plots. Without this flag, missing/stale data cache only emits
+a preparation command and skips Data/MC panels; MC plots/tables still run.
+The old score_qcd histograms cannot reconstruct score_ttHZ. New caches are
+`cache/tthz_data_mc__sidebands.json` and, for unblinded observations,
+`plots/qcd_data_mc/private_unblinded/cache/tthz_data_histograms.json`.
+They do not replace any MC cache, QCD-score cache or mass-only data cache.
+
+Settings live in `qcd_data_mc.tthz_process_diagnostics`. The primary baseline
+has no QCD, ttHZ, mass or flavour cut beyond process-stage selection; the second
+context applies only `conditional_qcd_cut: 0.01` (set null to disable).
+Both main score_ttHZ distributions are plotted **before** a ttHZ cut, using
+50 uniform linear bins over [0,1], expected yields and log-y. The ratios remain
+Data/nonQCD and Data/allMC, not Data divided by individual processes. Sideband
+mode removes inclusive [100,150] GeV from both Data and MC; MC-only cumulative
+tables and shape comparisons remain mass-inclusive.
+
+The cumulative `>` grid is 0.20, 0.30, 0.40, 0.50, 0.60, 0.65, 0.70, 0.75,
+0.80, 0.85, 0.90, 0.95, plus no-cut. Both contexts report signed yield, raw
+count, sumw2, effective statistics, process efficiency relative to that context,
+all-MC fractions and LF/c/b non-QCD fractions. These candidates do not choose
+a working point. Fixed-process shapes use ttLF/ttc/ttb/QCD, no extra QCD cut,
+and ttHZ > 0.30/0.40/0.50/0.60/0.70/0.80/0.90 plus no-cut. They compare
+regressed mass and actual mSD (50-200 GeV, 5 GeV/bin, from existing mass config)
+and linear score_qcd (100 bins over [0,1]). Optional mSD is skipped if uncached.
+No redundant conditional shape set or self-truncated ttHZ shape set is added.
+Shapes retain signed bins, normalize within the displayed range and show
+normalized-cut/normalized-uncut ratios, not efficiencies. Per-bin Neff < 10
+is recorded as a warning, not a cut; ratios have no independent-sample errors.
+
+Public outputs under `plots/ttHZ_process_diagnostics/` are:
+
+- `ttHZ_score__process_contributions__{baseline,qcd_lt_0p01}__sidebands_blinded.png`
+- `ttHZ_cut__cumulative_process_fractions.png` and its `__qcd_lt_0p01.png` counterpart
+- `{ttLF,ttc,ttb,qcd}__{regressed_mass_generic,msoftdrop,score_qcd}__ttHZ_cut_shape.png`
+
+Summaries are `summaries/ttHZ_process_diagnostics.{json,txt}` (MC-only adds
+`__mc_only`). Authorized unblinded plots and summaries instead live under
+`plots/qcd_data_mc/private_unblinded/ttHZ_process_diagnostics/` (summaries in
+its `summaries/` subdirectory); all private directories retain 0700 and verified
+EOS ACL restrictions. No blinded observed mass-window counts enter public
+summaries. The configured MC remains incomplete (single top and some ttV/ttH
+coverage missing); SF decomposition/systematic limitations are inherited from
+the QCD Data/MC workflow, without fitting normalization to observations.
+
+### V5 QCD process diagnostics
+
+`--only qcd-process-diagnostics` is an opt-in, cache-only baseline diagnostic.
+It never applies the nominal QCD veto, ttHZ threshold, mass window or flavour
+tagging. It is not included in a default full run and changes neither V4 nor 1L.
+
+```bash
+# Data/MC uses the same mass sidebands for both populations; MC shapes stay mass-inclusive.
+python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_0l_v5.json --from-cache --only qcd-process-diagnostics --data-blinding sidebands
+
+# Only after collaboration authorization; all outputs go under the protected private tree.
+python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_0l_v5.json --from-cache --only qcd-process-diagnostics --data-blinding unblinded --allow-unblinded-data
+
+# No data/cache/trigger access; distinct MC-only summary filename.
+python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_0l_v5.json --from-cache --only qcd-process-diagnostics --qcd-process-mc-only
+```
+
+Process groups are disjoint: only the `TTto*/TTTo*/TTBBto*` sample family
+(including BBDPS, with existing cache stitching) is split into `ttLF`,
+`ttc = ttcj+ttcc+tt2c`, and `ttb = ttbj+ttbb+tt2b` fine truth.
+QCD multijet is identified by `QCD-`/`QCD_` sample names, independently of
+Wto2Q/Zto2Q/WJets/ZJets/DY (`Vjets`). Originating ttH, ttZ and single-top
+(`ST_`, `ST-`, `TBbarQ`, `TbarBQ`) samples are separate. All remaining events,
+including unmatched ttbar truth, enter `Other non-QCD`; actual sample lists
+and absent groups are recorded. Single top and some ttV/ttH coverage remain
+missing in the current cache: the prediction is explicitly incomplete.
+
+The process-decomposed Data/MC plot reuses the existing 60 bins over
+`log10(score_qcd) = [-6,0]`, signed physical weights, trigger overlap audit,
+Data errors and both Data/nonQCD and Data/allMC ratios. No individual-process
+closure ratio is calculated. The plotted single-process curves are expected
+yields, not independently normalized shapes. Nonpositive log-y bins are
+masked for display only and retain their signed values in the summary.
+
+`qcd_data_mc.process_diagnostics.qcd_thresholds` defaults to
+`[0.01,0.05,0.095,0.15,0.255]`, always compared with an uncut reference.
+These are diagnostic candidates, not final working points. For each of ttLF,
+ttc and ttb the MC-only shape plots vary only this strict QCD upper cut:
+`score_ttHZ` has 50 bins over [0,1] (`score_bins`); regressed mass and optional
+mSD reuse `regressed_mass_fine_binning.mass_range/mass_bin_width` (50-200 GeV,
+5 GeV). mSD is read only if already cached, never substituted by regressed mass.
+Each curve is divided by its positive in-range signed sumw, with negative bins
+retained on linear y axes. The ratio is **normalized cut shape / normalized
+uncut shape**, not kept/uncut efficiency. Only central ratios are drawn because
+the samples overlap; sumw2 and effective statistics are saved. Nonpositive
+normalizations/denominators produce explicit nulls, not epsilon replacements.
+
+Public sideband outputs live in `plots/qcd_process_diagnostics/`:
+`qcd_score__process_contributions__baseline__sidebands_blinded.png` and
+`{ttLF,ttc,ttb}__{score_ttHZ,regressed_mass_generic,msoftdrop}__qcd_cut_shape.png`.
+Summaries are `summaries/qcd_process_diagnostics.{json,txt}` (MC-only adds
+`__mc_only`). They record full-baseline MC composition at each cut, per-bin
+contributions, exact samples, weights, flows, nonpositive/empty bins and the
+separate Data/MC selection. Private unblinded plots/summaries instead live in
+`plots/qcd_data_mc/private_unblinded/qcd_process_diagnostics/`, using the same
+0700 and verified EOS ACL protection as the existing unblinded workflow.
+
+Both existing V5 MC cache and dedicated QCD-score data histogram cache are
+reused without schema changes. The data cache must match source files,
+trigger definition, binning and blinding; the mass-only data cache cannot
+substitute for it. Missing/stale data cache skips the Data/MC plot but retains
+MC shapes and prints an explicit preparation command. It never scans data
+ROOT automatically. To prepare/refresh data explicitly, use the existing
+workflow below with `--qcd-data-mc-selection baseline --refresh-qcd-data-cache`
+and the matching blinding flags. This preparation reads data ROOT and also
+regenerates the original baseline plot. No normalization is fitted to Data;
+SF decomposability and incomplete-background limitations are unchanged.
 
 ### V5 QCD-score real Data/MC diagnostic
 

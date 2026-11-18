@@ -21,6 +21,7 @@ if str(SRC_ROOT) not in sys.path:
 from tthcc_an.boosted_higgs_tagger_study.config import (
     expand_file_patterns as _expand_file_patterns,
     load_boosted_config_payload,
+    sample_file_patterns,
     resolve_output_dir as _resolve_output_dir,
 )
 
@@ -245,7 +246,7 @@ def load_expanded_samples(config_path: Path) -> dict[str, Any]:
     expanded_samples: list[dict[str, Any]] = []
     for entry in samples:
         expanded_entry = dict(entry)
-        expanded_entry["files"] = _expand_file_patterns(list(entry["files"]))
+        expanded_entry["files"] = _expand_file_patterns(sample_file_patterns(entry, payload.get("study", {})))
         if not expanded_entry["files"]:
             raise ValueError(f"No files found for sample '{entry.get('name', 'unknown')}'.")
         expanded_samples.append(expanded_entry)
@@ -280,6 +281,9 @@ def build_chunk_manifests(
                 "plot": config_payload.get("plot", {}),
                 "samples": [{**sample, "files": file_group}],
             }
+            # A chunk must read its explicit subset, not expand the full sample again.
+            manifest_payload["study"] = dict(manifest_payload["study"])
+            manifest_payload["study"].pop("sample_file_pattern", None)
             write_text(manifest_path, json.dumps(manifest_payload, indent=2))
             jobs.append(
                 {
