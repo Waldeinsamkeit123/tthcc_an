@@ -75,7 +75,7 @@ def savefig(fig,path):
 
 def axes(label,xlabel,ylabel):
     fig,ax=plt.subplots(figsize=(9,6))
-    hep.cms.label("Simulation",data=False,ax=ax,com=13.6,year="2024",fontsize=15)
+    hep.cms.label("",data=False,ax=ax,com=13.6,year="2024",fontsize=15)
     ax.set(xlabel=xlabel,ylabel=ylabel)
     ax.text(.02,.96,label,transform=ax.transAxes,va="top",fontsize=10)
     ax.grid(alpha=.2)
@@ -110,7 +110,7 @@ def plot_calibration(out,arrays,meta,settings,hists,roc):
         fig,ax=axes(group+" vs non-Higgs","Signal jet efficiency","Non-Higgs jet efficiency")
         for name,curve in curves.items():
             if curve["status"]!="available":continue
-            line,=ax.plot(curve["signal_efficiency"],curve["background_efficiency"],label=name)
+            line,=ax.plot(curve["signal_efficiency"],curve["background_efficiency"],label=f"{name} (AUC ≈ {curve['AUC_grid_approximation']:.4f})")
             for cut in meta["cuts"]:
                 if cut["score"]==name and cut["mode"]=="fixed_mistag" and cut["target"] in [.01,.02]:
                     idx=min(int(round(cut["threshold"]*(len(grid)-1))),len(grid)-1)
@@ -152,6 +152,15 @@ def binned_quality(array, threshold):
             "index_order":"cut (baseline=0), group, region, bin", "N_eff_formula":"sumw^2/sumw2; undefined for sumw2=0"}
 
 
+def plot_correlation(out,histograms,score):
+    for gi,group in enumerate(("hcc_pure","hbb_pure","non-Higgs")):
+        fig,ax=axes(group,"D0",score)
+        hist=histograms[gi,:,:,1]
+        mesh=ax.pcolormesh(np.linspace(0,1,hist.shape[0]+1),np.linspace(0,1,hist.shape[1]+1),normalized(hist).T,shading="auto")
+        fig.colorbar(mesh,ax=ax,label="Weighted jet fraction");ax.plot([0,1],[0,1],"k--",lw=1)
+        savefig(fig,out/f"correlation__D0__{score}__{group}.png")
+
+
 def plot_evaluation(out,arrays,meta,settings,rows):
     important=[i for i,c in enumerate(meta["cuts"]) if c["mode"]=="fixed_mistag" and c["target"] in [.01,.02]]
     for target in (.01,.02):
@@ -160,28 +169,26 @@ def plot_evaluation(out,arrays,meta,settings,rows):
             r=[next((r for r in rows if r["score"]==s and r["mode"]=="fixed_mistag" and r["target"]==target and r["group"]==group and r["region"]==region),None) for s in SCORES]
             ax.plot(SCORES,[np.nan if x is None or x["efficiency"] is None else x["efficiency"] for x in r],marker="o",label=group+" -> "+region)
         ax.tick_params(axis="x",rotation=25);ax.legend();savefig(fig,out/f"wp_efficiencies__{target:g}.png")
-        fig,ax=axes(f"Paired D0 vs D_ThadW; mistag target {100*target:g}%","Truth population","Fraction of baseline jets")
-        ci=next(i for i,c in enumerate(meta["cuts"]) if c["score"]=="D_ThadW" and c["mode"]=="fixed_mistag" and c["target"]==target)
-        for state,label in enumerate(("pass -> pass","pass -> fail","fail -> pass","fail -> fail")):
-            values=[]
-            for group in ("hcc_pure","hbb_pure","non-Higgs"):
-                indices=named_groups()[group]
-                total=summed(arrays["population"],indices)[1]
-                value=summed(arrays["migration"][ci],indices)[state,1]
-                values.append(fraction(value,total))
-            ax.plot(["hcc_pure","hbb_pure","non-Higgs"],np.asarray(values,float),marker="o",label=label)
-        ax.legend(ncol=2,fontsize=9);savefig(fig,out/f"migration__D0__D_ThadW__{target:g}.png")
+        for score in ("D_Tqq","D_ThadW"):
+            fig,ax=axes(f"Paired D0 vs {score}; mistag target {100*target:g}%","Truth population","Fraction of baseline jets")
+            ci=next(i for i,c in enumerate(meta["cuts"]) if c["score"]==score and c["mode"]=="fixed_mistag" and c["target"]==target)
+            for state,label in enumerate(("pass -> pass","pass -> fail","fail -> pass","fail -> fail")):
+                values=[]
+                for group in ("hcc_pure","hbb_pure","non-Higgs"):
+                    indices=named_groups()[group]
+                    total=summed(arrays["population"],indices)[1]
+                    value=summed(arrays["migration"][ci],indices)[state,1]
+                    values.append(fraction(value,total))
+                ax.plot(["hcc_pure","hbb_pure","non-Higgs"],np.asarray(values,float),marker="o",label=label)
+            ax.legend(ncol=2,fontsize=9,loc="upper left",bbox_to_anchor=(0,.90));savefig(fig,out/f"migration__D0__{score}__{target:g}.png")
     fig,ax=axes("Fixed historical Hcc acceptance; lower executable envelope","Discriminator","Hcc-like acceptance")
     for group in ("non-Higgs","qcd","ttbar","ttbb","wjets","zjets","hbb_pure"):
         r=[next((r for r in rows if r["score"]==s and r["mode"]=="fixed_hcc" and r["envelope"]=="lower" and r["group"]==group and r["region"]=="Hcc"),None) for s in SCORES]
         ax.plot(SCORES,[np.nan if x is None or x["efficiency"] is None else x["efficiency"] for x in r],marker="o",label=group)
     ax.tick_params(axis="x",rotation=25);ax.legend(ncol=2,fontsize=9);savefig(fig,out/"fixed_hcc__background_acceptance.png")
-    for gi,group in enumerate(("hcc_pure","hbb_pure","non-Higgs")):
-        fig,ax=axes(group,"D0","D_ThadW")
-        hist=arrays["correlation"][gi,:,:,1]
-        mesh=ax.pcolormesh(np.linspace(0,1,hist.shape[0]+1),np.linspace(0,1,hist.shape[1]+1),normalized(hist).T,shading="auto")
-        fig.colorbar(mesh,ax=ax,label="Weighted jet fraction");ax.plot([0,1],[0,1],"k--",lw=1)
-        savefig(fig,out/f"correlation__D0__D_ThadW__{group}.png")
+    plot_correlation(out,arrays["correlation"],"D_ThadW")
+    if "correlation_tqq" in arrays:
+        plot_correlation(out,arrays["correlation_tqq"],"D_Tqq")
     for si,score in enumerate(("D0","D_ThadW")):
         cut=next(c for c in meta["cuts"] if c["score"]==score and c["mode"]=="fixed_mistag" and c["target"]==.02)
         fig,ax=axes(f"{score}; non-Higgs target 2%; y split=0.80",score,"Xbb/(Xbb+Xcc)")
@@ -197,40 +204,89 @@ def plot_evaluation(out,arrays,meta,settings,rows):
             ax.text(.98,.95-gi*.06,f"Hbb: {pct(values[1])}",transform=ax.transAxes,ha="right",color=color,fontsize=9)
         ax.axvline(cut["threshold"],color="black");ax.plot([cut["threshold"],1],[.8,.8],color="black")
         ax.legend(loc="upper left");ax.set(xlim=(0,1),ylim=(0,1));savefig(fig,out/f"strategy__{score}__2pct.png")
-    primary=[ci for ci in important if meta["cuts"][ci]["score"] in ("D0","D_ThadW","D_TallW")]
-    for group in ("hcc_pure","hbb_pure","non-Higgs","qcd","ttbar"):
-        indices=named_groups()[group]
-        for ri,region in enumerate(("x_only","Hcc","Hbb")):
-            fig,(ax,ratio)=plt.subplots(2,1,sharex=True,figsize=(9,7),gridspec_kw={"height_ratios":[3,1],"hspace":.06})
-            hep.cms.label("Simulation",data=False,ax=ax,com=13.6,year="2024",fontsize=14)
-            edges=np.asarray(settings["mass_edges"]); baseline=summed(arrays["shape"][0],indices)[ri,:,1]
-            base=normalized(baseline);ax.stairs(base,edges,color="black",label="Baseline")
+    for suffix,scores in (("",("D0","D_ThadW","D_TallW")),("__D0__D_Tqq",("D0","D_Tqq"))):
+        primary=[ci for ci in important if meta["cuts"][ci]["score"] in scores]
+        for group in ("hcc_pure","hbb_pure","non-Higgs","qcd","ttbar"):
+            indices=named_groups()[group]
+            for ri,region in enumerate(("x_only","Hcc","Hbb")):
+                fig,(ax,ratio)=plt.subplots(2,1,sharex=True,figsize=(9,7),gridspec_kw={"height_ratios":[3,1],"hspace":.06})
+                hep.cms.label("",data=False,ax=ax,com=13.6,year="2024",fontsize=14)
+                edges=np.asarray(settings["mass_edges"]); baseline=summed(arrays["shape"][0],indices)[ri,:,1]
+                base=normalized(baseline);ax.stairs(base,edges,color="black",label="Baseline")
+                for ci in primary:
+                    cut=meta["cuts"][ci]; shape=normalized(summed(arrays["shape"][ci+1],indices)[ri,:,1])
+                    label=f"{cut['score']}, target {100*cut['target']:g}%"
+                    line=ax.stairs(shape,edges,label=label)
+                    rat=np.full(base.shape,np.nan);np.divide(shape,base,out=rat,where=base>0)
+                    ratio.stairs(rat,edges,color=line.get_edgecolor())
+                ax.set_ylabel("Normalized weighted jet fraction");ax.legend(fontsize=8,ncol=2);ax.set_title(group+"; "+region,fontsize=11)
+                ratio.axhline(1,color="black",ls="--");ratio.set(xlabel="msoftdrop [GeV]",ylabel="Shape / baseline",xlim=(50,200))
+                savefig(fig,out/f"mass_sculpting__{group}__{region}{suffix}.png")
+        edges=np.asarray(settings["pt_edges"]);center=(edges[:-1]+edges[1:])/2
+        for group in ("hcc_pure","hbb_pure","non-Higgs","qcd","ttbar","ttbb","wjets","zjets"):
+            indices=named_groups()[group]
+            fig,ax=axes(group+"; fixed global WPs","FatJet pT [GeV]","Jet acceptance")
             for ci in primary:
-                cut=meta["cuts"][ci]; shape=normalized(summed(arrays["shape"][ci+1],indices)[ri,:,1])
-                label=f"{cut['score']}, target {100*cut['target']:g}%"
-                line=ax.stairs(shape,edges,label=label)
-                rat=np.full(base.shape,np.nan);np.divide(shape,base,out=rat,where=base>0)
-                ratio.stairs(rat,edges,color=line.get_edgecolor())
-            ax.set_ylabel("Normalized weighted jet fraction");ax.legend(fontsize=8,ncol=2);ax.set_title(group+"; "+region,fontsize=11)
-            ratio.axhline(1,color="black",ls="--");ratio.set(xlabel="msoftdrop [GeV]",ylabel="Shape / baseline",xlim=(50,200))
-            savefig(fig,out/f"mass_sculpting__{group}__{region}.png")
-    edges=np.asarray(settings["pt_edges"]);center=(edges[:-1]+edges[1:])/2
-    for group in ("hcc_pure","hbb_pure","non-Higgs","qcd","ttbar","ttbb","wjets","zjets"):
-        indices=named_groups()[group]
-        fig,ax=axes(group+"; fixed global WPs","FatJet pT [GeV]","Jet acceptance")
-        for ci in primary:
-            cut=meta["cuts"][ci];r=1 if group=="hcc_pure" else 2 if group=="hbb_pure" else 0
-            num=summed(arrays["pt"][ci+1],indices)[r,1:-1,1]
-            # Signal efficiency denominator is all baseline signal jets in each pT bin.
-            base=summed(arrays["pt"][0],indices)[0,1:-1,1]
-            eff=np.full(base.shape,np.nan);np.divide(num,base,out=eff,where=base>0)
-            ax.plot(center,eff,marker="o",label=f"{cut['score']} {100*cut['target']:g}%")
-        ax.legend(ncol=2,fontsize=8);savefig(fig,out/f"pt_dependence__{group}.png")
+                cut=meta["cuts"][ci];r=1 if group=="hcc_pure" else 2 if group=="hbb_pure" else 0
+                num=summed(arrays["pt"][ci+1],indices)[r,1:-1,1]
+                # Signal efficiency denominator is all baseline signal jets in each pT bin.
+                base=summed(arrays["pt"][0],indices)[0,1:-1,1]
+                eff=np.full(base.shape,np.nan);np.divide(num,base,out=eff,where=base>0)
+                ax.plot(center,eff,marker="o",label=f"{cut['score']} {100*cut['target']:g}%")
+            ax.legend(ncol=2,fontsize=8);savefig(fig,out/f"pt_dependence__{group}{suffix}.png")
 
 
 def finalize(args,meta,arrays,settings,calibration):
     root=Path(args.outdir); summary=root/"summaries"; tables=root/"tables"; out=root/"plots/x_discriminator_comparison"
     for p in (root,summary,tables):p.mkdir(parents=True,exist_ok=True)
+    # Plot-only must preserve frozen calibration, caches and numerical summaries.
+    if meta["phase"] == "contour-tqq":
+        from .config import load_boosted_config_payload
+        from .definitions import GLOBALPART3_CONTOUR_CATEGORIES
+        from .plotting import PlotStyle
+        from .strategy_reporting import plot_strategy_v3
+        from .topw_comparison import tqq_contour_cut
+
+        cut = tqq_contour_cut(meta["cuts"])
+        plane = arrays["tqq_xy"]
+        regions = arrays["tqq_regions"]
+        totals = regions.sum(axis=1)
+        if not np.allclose(plane.sum(axis=(1, 2)), totals) or np.any(totals <= 0):
+            raise ValueError("Incomplete D_Tqq contour truth populations")
+        row = {"x_cut": cut["threshold"]}
+        for category, counts, total in zip(GLOBALPART3_CONTOUR_CATEGORIES, regions, totals):
+            group = category["key"]
+            rejected, hcc, hbb = counts / total
+            if group == "others":
+                group = "non_higgs"
+                if not np.isclose(hcc + hbb, cut["achieved"]):
+                    raise ValueError("D_Tqq contour mistag differs from the frozen X-only working point")
+            row.update({group + "_rejected": rejected, group + "_to_Hcc": hcc, group + "_to_Hbb": hbb})
+        if not args.plot_only:
+            save_payload(root / "contour_tqq_input.npz", meta, arrays)
+        if not args.skip_plots:
+            out.mkdir(parents=True, exist_ok=True)
+            edges = np.linspace(0, 1, plane.shape[-1] + 1)
+            contour = {"x_edges": edges, "y_edges": edges, "categories": GLOBALPART3_CONTOUR_CATEGORIES,
+                       "weight_category": plane}
+            style = PlotStyle(**load_boosted_config_payload(args.config)["plot"])
+            plot_strategy_v3(contour, row, out / "D_Tqq__vs__gpart_xbb_vs_xcc__strategy_v3.png",
+                             style, x_label=r"gParT3 $D_{Tqq}$")
+        return {"outdir": str(root), "phase": meta["phase"], "files": len(meta["files"])}
+    if meta["phase"]=="correlate-tqq":
+        if not args.plot_only:
+            save_payload(root/"correlation_tqq_input.npz",meta,arrays)
+        if not args.skip_plots:plot_correlation(out,arrays["correlation_tqq"],"D_Tqq")
+        return {"outdir":str(root),"phase":meta["phase"],"files":len(meta["files"])}
+    if args.plot_only:
+        if not args.skip_plots:
+            if meta["phase"]=="calibrate":
+                hists,roc=histogram_curves(arrays,settings)
+                plot_calibration(out,arrays,meta,settings,hists,roc)
+            else:
+                rows,_,_=evaluation_tables(arrays,meta,settings)
+                plot_evaluation(out,arrays,meta,settings,rows)
+        return {"outdir":str(root),"phase":meta["phase"],"files":len(meta["files"])}
     save_payload(root/("calibration_input.npz" if meta["phase"]=="calibrate" else "plot_input.npz"),meta,arrays)
     audit={"branch_mapping":meta["definition"]["branches"],"files":meta["branch_audit"],
            "conditions":{name:stats(arrays["audit"][i]) for i,name in enumerate(AUDIT_NAMES)},

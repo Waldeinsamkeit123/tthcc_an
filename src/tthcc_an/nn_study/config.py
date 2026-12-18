@@ -1,12 +1,33 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+import json
+import re
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from tthcc_an.config_loader import expand_file_patterns, load_json_maybe_with_comments
+from tthcc_an.config_loader import expand_file_patterns, load_json_maybe_with_comments, strip_json_line_comments
+
+
+def load_pepper_json(path):
+    # These Pepper inputs are JSON with line/block comments; preserve quoted paths.
+    text = re.sub(
+        r'"(?:\\.|[^"\\])*"|/\*.*?\*/',
+        lambda match: match[0] if match[0].startswith('"') else " ",
+        Path(path).read_text(), flags=re.S,
+    )
+    return json.loads(strip_json_line_comments(text))
+
+
+def pepper_xsec_fb(xsecs, dataset):
+    xsec = xsecs[dataset]
+    if isinstance(xsec, str):
+        if not re.fullmatch(r"[0-9eE+*/().\s-]+", xsec):
+            raise ValueError(f"Non-arithmetic cross-section expression for {dataset}")
+        xsec = eval(xsec, {"__builtins__": {}})
+    return float(xsec)
 
 
 DEFAULT_TREE_NAME = "Events"
@@ -176,6 +197,7 @@ class NnAnalysisRegionsConfig:
     ar_cuts: list[NnAnalysisRegionCut]
     ar_score_plot_ranges: dict[str, NnArScorePlotRange]
     conditional_qcd_veto: NnConditionalQcdVetoConfig
+    auto_veto: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,6 +248,7 @@ class NnStudyConfig:
     repo_root: Path
     channel: str
     input_location: str
+    data_input_location: str
     sample_file_pattern: str | None
     outdir: Path
     tree_name: str
@@ -262,6 +285,56 @@ class NnStudyConfig:
     validate_auc_with_sklearn: bool
     year: str
     energy_tev: float
+
+    merged_weight_normalization: dict[str, Any] | None = None
+    deduplicate_pepper_chunks: bool = False
+
+    def data_files(self, stream: str) -> list[str]:
+        pattern = self.sample_file_pattern or "{input_location}/{name}/*.root"
+        return expand_file_patterns([pattern.format(input_location=self.data_input_location, name=stream, dataset=stream)])
+
+    def available_input_samples(self) -> set[str]:
+        root = Path(self.input_location)
+        if self.merged_weight_normalization:
+            return {p.name.rsplit("_merged_", 1)[0] for p in root.glob("*_merged_[0-9]*.root")}
+        return {p.name for p in root.iterdir() if p.is_dir()}
+
+    @property
+    def qcd_scan_truth_names(self) -> list[str]:
+        return next((g.truth_categories for g in self.qcd_score_scan.groups if g.name == "qcd"), ["qcd"])
+
+    @property
+    def mass_veto_score(self) -> NnScoreClass:
+        name = self.regressed_mass_fine_binning.get("veto_score", "qcd")
+        return next(score for score in self.scores if score.name == name)
+
+    @property
+    def mass_veto_label(self) -> str:
+        score = self.mass_veto_score
+        return "QCD" if score.name == "qcd" else score.label
+
+    @property
+    def regressed_mass_branch(self) -> str:
+        return self.regressed_mass_fine_binning.get("mass_branch", "TargetFatJet_regressed_mass_generic")
+
+    @property
+    def regressed_mass_label(self) -> str:
+        kind = self.regressed_mass_branch.removeprefix("TargetFatJet_regressed_mass_")
+        return f"Target FatJet regressed mass ({kind}) (GeV)"
+
+    def additional_mass_config(self) -> NnStudyConfig | None:
+        branch = self.regressed_mass_fine_binning.get("additional_mass_branch")
+        if not branch:
+            return None
+        if branch != "TargetFatJet_regressed_mass_x2p" or branch not in self.analysis_branches:
+            raise ValueError("Additional mass study requires the cached TargetFatJet_regressed_mass_x2p branch.")
+        options = {**self.regressed_mass_fine_binning, "mass_branch": branch}
+        options.pop("additional_mass_branch")
+        return replace(self, outdir=self.outdir / "regressed_mass_x2p",
+                       regressed_mass_fine_binning=options,
+                       qcd_data_mc={**self.qcd_data_mc, "mass_branch": branch},
+                       plot_options={**self.plot_options, "study_label": self.plot_options["study_label"] + " (x2p)"},
+                       significance_mass_window=replace(self.significance_mass_window, branch=branch))
 
     @property
     def score_names(self) -> list[str]:
@@ -315,12 +388,10 @@ class NnStudyConfig:
         branches.update(_expression_branch_names(self.selection))
         for sample in self.samples:
             branches.update(_expression_branch_names(sample.selection))
-        for truth in self.truth_categories:
-            branches.update(_expression_branch_names(truth.expression))
-        for truth in self.prediction_truth_categories:
-            branches.update(_expression_branch_names(truth.expression))
-        for truth in self.diagnostic_truth_categories:
-            branches.update(_expression_branch_names(truth.expression))
+        for truth in (*self.truth_categories, *self.prediction_truth_categories,
+                      *self.diagnostic_truth_categories):
+            # sample_label comes from the configured dataset, not the Events tree.
+            branches.update(_expression_branch_names(truth.expression) - {"sample_label"})
         branches.add(self.weight_branch)
         return sorted(branches)
 
@@ -976,6 +1047,7 @@ def _load_analysis_regions(
     return NnAnalysisRegionsConfig(
         enabled=enabled,
         ar_cuts=ar_cuts,
+        auto_veto=bool(region_payload.get("auto_veto", False)),
         ar_score_plot_ranges=ar_score_plot_ranges,
         conditional_qcd_veto=NnConditionalQcdVetoConfig(
             enabled=conditional_enabled,
@@ -1447,6 +1519,13 @@ def load_nn_study_config(
     if gen_sumw_file is None or xsec_file is None or lumi_fb is None:
         raise ValueError("normalization.gen_sumw_file, xsec_file, and lumi_fb are required.")
 
+    merged = normalization.get("merged_weight_normalization")
+    if merged is not None:
+        merged = {"lumi_fb": float(merged["lumi_fb"]),
+                  "xsec_file": str(_resolve_path(merged["xsec_file"], config_path.parent))}
+        if not isfinite(merged["lumi_fb"]) or merged["lumi_fb"] <= 0:
+            raise ValueError("Invalid merged MC luminosity.")
+
     effective_max_files = max_files_per_sample
     if effective_max_files is None and study.get("max_files_per_sample") is not None:
         effective_max_files = int(study["max_files_per_sample"])
@@ -1458,6 +1537,9 @@ def load_nn_study_config(
         repo_root=repo_root_path,
         channel=str(study.get("channel", "unknown")),
         input_location=input_location,
+        data_input_location=str(study.get("data_input_location", input_location)),
+        merged_weight_normalization=merged,
+        deduplicate_pepper_chunks=bool(study.get("deduplicate_pepper_chunks", False)),
         sample_file_pattern=sample_file_pattern,
         outdir=_resolve_outdir(repo_root_path, study.get("outdir"), outdir),
         tree_name=str(study.get("tree_name", DEFAULT_TREE_NAME)),

@@ -12,6 +12,7 @@ from tthcc_an.nn_study.analysis_regions import (
     run_ar_score_distributions,
     run_conditional_qcd_veto,
 )
+from tthcc_an.nn_study.ar_veto import plot_ar_scan, resolve_ar_veto
 from tthcc_an.nn_study.cache import (
     cache_analysis_branches,
     cache_metadata_path,
@@ -42,6 +43,7 @@ from tthcc_an.nn_study.regressed_mass_fine_binning import (
     run_regressed_mass_fine_binning,
 )
 from tthcc_an.nn_study.reporting import format_summary_text, write_json, write_text
+from tthcc_an.nn_study.non_tt_score_scan import run_non_tt_score_scan
 from tthcc_an.nn_study.score_significance import run_score_significance
 from tthcc_an.nn_study.score_significance_2d import run_score_significance_2d
 from tthcc_an.nn_study.tthz_qcd_discriminant import run_tthz_qcd_discriminant
@@ -62,6 +64,7 @@ PLOT_CHOICES = (
     "ar-score-distributions",
     "qcd-veto-conditional",
     "qcd-score-scan",
+    "non-tt-score-scan",
     "qcd-data-mc",
     "qcd-process-diagnostics",
     "tthz-process-diagnostics",
@@ -106,9 +109,9 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--data-blinding", choices=("sidebands", "unblinded"), default=None,
-                        help="Score Data/MC diagnostics only; defaults to sidebands.")
+                        help="Score or mass Data/MC diagnostics. Mass histograms use the config default.")
     parser.add_argument("--allow-unblinded-data", action="store_true",
-                        help="Explicitly confirm collaboration authorization for private unblinded qcd-data-mc outputs.")
+                        help="Explicitly confirm collaboration authorization for private unblinded data outputs.")
     parser.add_argument("--qcd-data-mc-selection", choices=("baseline", "tthz", "both"), default=None)
     parser.add_argument("--refresh-qcd-data-cache", action="store_true")
     parser.add_argument("--qcd-process-mc-only", action="store_true",
@@ -126,7 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cache_mode.add_argument(
         "--prepare-data-cache",
         action="store_true",
-        help="Read only real-data score/mass branches into a blinded sideband cache.",
+        help="Fill observed mass histograms using the study blinding setting or --data-blinding.",
     )
     cache_mode.add_argument(
         "--from-cache",
@@ -304,6 +307,9 @@ def _coarse_union_validation(config: Any, dataset: NnDataset) -> dict[str, Any]:
         "ttHZ": ["ttHcc", "ttHbb", "ttZqq", "ttZcc", "ttZbb"],
         "ttjets": ["ttLF", "ttcj", "ttcc", "tt2c", "ttbj", "ttbb", "tt2b"],
     }
+    if "non_tt" in config.prediction_truth_names:
+        components["ttjets"].append("ttX")
+        components["non_tt"] = ["qcd", "Wjets", "DYjets", "single_top", "diboson"]
     fine_index = {name: index for index, name in enumerate(config.truth_names)}
     coarse_index = {
         name: index for index, name in enumerate(config.prediction_truth_names)
@@ -417,6 +423,34 @@ def _prepare_cache(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    # The second sideband definition needs its own observed histogram cache.
+    sideband_modes = {"qcd-data-mc", "qcd-process-diagnostics", "tthz-process-diagnostics"}
+    paired_sidebands = (args.only and set(args.only) & sideband_modes
+                        and args.data_blinding != "unblinded"
+                        and not args.qcd_process_mc_only and not args.tthz_process_mc_only)
+    if not (args.prepare_data_cache or (args.only and set(args.only) & sideband_modes)):
+        return _run(args)
+    base = _load_config(args, discover_sample_files=False)
+    if base.analysis_regions.auto_veto:
+        # Dedicated histogram workflows need the MC cut before defining their data cache.
+        dataset, _ = load_nn_cache(
+            config=base, cache_path=resolve_cache_path(base, args.cache_path),
+            score_names=["ttHZ", base.mass_veto_score.name], analysis_branches=[],
+        )
+        base, _ = resolve_ar_veto(base, dataset)
+        del dataset
+    if not paired_sidebands:
+        return _run(args, base)
+    result = _run(args, base)
+    alternate = base.additional_mass_config()
+    if alternate is not None:
+        shared_cache = resolve_cache_path(base, args.cache_path)
+        other_args = argparse.Namespace(**{**vars(args), "cache_path": str(shared_cache)})
+        result["additional_mass_study"] = _run(other_args, alternate)
+    return result
+
+
+def _run(args: argparse.Namespace, diagnostic_config=None) -> dict[str, Any]:
     if args.only and "tthz-process-diagnostics" in args.only:
         if args.only != ["tthz-process-diagnostics"] or not args.from_cache:
             raise ValueError("tthz-process-diagnostics requires --from-cache and a separate --only mode.")
@@ -425,7 +459,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("ttHZ diagnostics require baseline selection and dedicated ttHZ cache options.")
         if args.tthz_process_mc_only and (args.data_blinding is not None or args.allow_unblinded_data or args.refresh_tthz_data_cache):
             raise ValueError("MC-only ttHZ diagnostics do not accept data options.")
-        config = _load_config(args, discover_sample_files=False)
+        config = diagnostic_config or _load_config(args, discover_sample_files=False)
         return run_tthz_process_diagnostics(
             config=config, mc_cache_path=resolve_cache_path(config, args.cache_path),
             blinding=args.data_blinding or "sidebands", allow_unblinded=args.allow_unblinded_data,
@@ -441,7 +475,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("Process diagnostics require baseline selection and existing caches; prepare data via qcd-data-mc.")
         if args.qcd_process_mc_only and (args.data_blinding is not None or args.allow_unblinded_data):
             raise ValueError("MC-only diagnostics do not accept data-blinding options.")
-        config = _load_config(args, discover_sample_files=False)
+        config = diagnostic_config or _load_config(args, discover_sample_files=False)
         return run_qcd_process_diagnostics(
             config=config, mc_cache_path=resolve_cache_path(config, args.cache_path),
             blinding=args.data_blinding or "sidebands", allow_unblinded=args.allow_unblinded_data,
@@ -454,7 +488,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("qcd-data-mc requires --from-cache and must run as a separate --only mode.")
         if args.selection is not None or args.mass_sculpting_score is not None or args.force:
             raise ValueError("qcd-data-mc does not accept selection overrides or --force; use --refresh-qcd-data-cache.")
-        config = _load_config(args, discover_sample_files=False)
+        config = diagnostic_config or _load_config(args, discover_sample_files=False)
         return run_qcd_data_mc(
             config=config, mc_cache_path=resolve_cache_path(config, args.cache_path),
             blinding=args.data_blinding or "sidebands",
@@ -462,9 +496,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             selection=args.qcd_data_mc_selection or "both",
             refresh_data_cache=args.refresh_qcd_data_cache,
         )
-    if (args.data_blinding is not None or args.allow_unblinded_data
-            or args.qcd_data_mc_selection is not None or args.refresh_qcd_data_cache):
-        raise ValueError("Data-blinding options require --only qcd-data-mc.")
+    mass_data_mode = args.prepare_data_cache or args.only == ["regressed-mass-fine-binning"]
+    unblind_mass = None if args.data_blinding is None else args.data_blinding == "unblinded"
+    if args.data_blinding is not None or args.allow_unblinded_data:
+        if not mass_data_mode:
+            raise ValueError("Data-blinding options require a data diagnostic.")
+        if (args.data_blinding == "unblinded") != args.allow_unblinded_data:
+            raise ValueError("Private mass histograms require --data-blinding unblinded and --allow-unblinded-data together.")
+    if args.qcd_data_mc_selection is not None or args.refresh_qcd_data_cache:
+        raise ValueError("QCD cache options require --only qcd-data-mc.")
     if args.force and not (args.prepare_cache or args.prepare_data_cache):
         raise ValueError("--force requires --prepare-cache or --prepare-data-cache.")
     if args.prepare_cache:
@@ -472,7 +512,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.prepare_data_cache:
         if args.only is not None or args.mass_sculpting_score is not None or args.selection is not None:
             raise ValueError("--prepare-data-cache cannot use --only, --selection, or --mass-sculpting-score.")
-        return prepare_data_cache(_load_config(args, discover_sample_files=False), force=args.force)
+        return prepare_data_cache(diagnostic_config or _load_config(args, discover_sample_files=False), force=args.force, unblinded=unblind_mass)
     if args.only and set(args.only) & {"regressed-mass-fine-binning", "regressed-mass-mcstat"}:
         if {"regressed-mass-fine-binning", "regressed-mass-mcstat"} <= set(args.only):
             raise ValueError("Choose either the data/MC or MC-only fine-binning mode.")
@@ -489,6 +529,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     plot_dir.mkdir(parents=True, exist_ok=True)
     summary_dir = config.outdir / "summaries"
     plot_groups = set(args.only or ("scores", "confusion", "roc", "auc"))
+    if args.only is None and args.from_cache and config.analysis_regions.auto_veto:
+        plot_groups.update({"fine-truth-stacks", "regressed-mass-mcstat"})
     if args.only is None and config.mass_sculpting.enabled:
         plot_groups.add("mass-sculpting")
     if args.only is None and config.score_significance.enabled:
@@ -506,6 +548,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
     ):
         plot_groups.add("score-qcd-fine-truth-split")
+    if args.only is None and "non_tt" in config.score_names:
+        plot_groups.add("non-tt-score-scan")
+    if "non-tt-score-scan" in plot_groups and "non_tt" not in config.score_names:
+        raise ValueError("non-tt-score-scan requires the 1L non_tt score.")
     if args.only is None and config.qcd_score_scan.enabled:
         plot_groups.add("qcd-score-scan")
     if args.only is None and config.analysis_regions.enabled:
@@ -574,6 +620,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("weighting_diagnostics is not enabled in this config.")
 
     loaded_score_names: list[str] = []
+    if config.analysis_regions.auto_veto:
+        loaded_score_names.extend(["ttHZ", config.mass_veto_score.name])
     if config.uses_distinct_prediction_truth:
         # Coarse score-sum validation is part of every downstream workflow.
         loaded_score_names.extend(config.score_names)
@@ -584,6 +632,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if "weighting-diagnostics" in plot_groups:
         loaded_score_names.extend(config.score_names)
     loaded_analysis_branches: list[str] = []
+    alternate_mass = config.additional_mass_config()
+    mass_dependent_groups = {"non-tt-score-scan", "score-significance", "qcd-score-scan",
+                             "regressed-mass-fine-binning", "regressed-mass-mcstat"}
+    if alternate_mass is not None and plot_groups & mass_dependent_groups:
+        loaded_analysis_branches.append(alternate_mass.regressed_mass_branch)
     if "mass-sculpting" in plot_groups:
         loaded_score_names.extend(
             scan.score_name
@@ -626,8 +679,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if "qcd-score-scan" in plot_groups:
         loaded_score_names.append(config.qcd_score_scan.score_name)
     if plot_groups & {"regressed-mass-fine-binning", "regressed-mass-mcstat"}:
-        loaded_score_names.extend(("ttHZ", "qcd"))
-        loaded_analysis_branches.append("TargetFatJet_regressed_mass_generic")
+        loaded_score_names.extend(("ttHZ", config.mass_veto_score.name))
+        loaded_analysis_branches.append(config.regressed_mass_branch)
     if "tthz-qcd-discriminant" in plot_groups:
         loaded_score_names.extend(("ttHZ", "qcd"))
         loaded_analysis_branches.append("TargetFatJet_regressed_mass_generic")
@@ -648,7 +701,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             loaded_score_names.append(conditional.qcd_score_name)
     if (
         config.significance_mass_window.enabled
-        and plot_groups & {"score-significance", "qcd-score-scan"}
+        and plot_groups & {"score-significance", "non-tt-score-scan", "qcd-score-scan"}
         and config.significance_mass_window.branch is not None
     ):
         loaded_analysis_branches.append(
@@ -678,6 +731,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             score_names=loaded_score_names,
             analysis_branches=loaded_analysis_branches,
         )
+    ar_scan = None
+    if config.analysis_regions.auto_veto:
+        config, ar_scan = resolve_ar_veto(config, dataset)
+        alternate_mass = config.additional_mass_config()
+        write_json(summary_dir / "ar_veto_working_point.json", ar_scan["working_point"])
     plot_format = str(config.plot_options.get("format", "png")).lower().lstrip(".")
     if plot_format not in {"png", "pdf"}:
         raise ValueError("plot.format must be either 'png' or 'pdf'.")
@@ -707,6 +765,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     plots: list[str] = []
+    if ar_scan is not None and plot_groups & {"qcd-score-scan", "non-tt-score-scan"}:
+        veto = config.mass_veto_score.name
+        plot_ar_scan(config, dataset, veto, f"{veto}_score_scan", result=ar_scan)
+        plots.append(ar_scan["plot"])
     if "score-qcd-fine-truth-split" in plot_groups:
         split_truths, split_truth_index = _qcd_split_fine_truth(config, dataset)
         score = next(score for score in config.all_scores if score.name == "qcd")
@@ -981,15 +1043,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
         plots.extend(mass_plots)
 
+    def run_mass_study(study, **options):
+        paths, result = study(config=config, dataset=dataset, plot_dir=plot_dir,
+                              summary_dir=summary_dir, plot_suffix=plot_suffix, **options)
+        if alternate_mass is not None:
+            extra_paths, extra_result = study(
+                config=alternate_mass, dataset=dataset, plot_dir=alternate_mass.outdir / "plots",
+                summary_dir=alternate_mass.outdir / "summaries", plot_suffix=plot_suffix, **options,
+            )
+            paths.extend(extra_paths)
+            result["additional_mass_study"] = extra_result
+        return paths, result
+
     score_significance_summary: dict[str, Any] | None = None
     if "score-significance" in plot_groups:
-        significance_plots, score_significance_summary = run_score_significance(
-            config=config,
-            dataset=dataset,
-            plot_dir=plot_dir,
-            summary_dir=summary_dir,
-            plot_suffix=plot_suffix,
-        )
+        significance_plots, score_significance_summary = run_mass_study(run_score_significance)
         plots.extend(significance_plots)
 
     score_significance_2d_summary: dict[str, Any] | None = None
@@ -1020,15 +1088,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             )
             plots.extend(hierarchical_plots)
 
+    non_tt_summary = None
+    if "non-tt-score-scan" in plot_groups:
+        paths, non_tt_summary = run_non_tt_score_scan(config, dataset)
+        plots.extend(paths)
     qcd_score_scan_summary: dict[str, Any] | None = None
     if "qcd-score-scan" in plot_groups:
-        qcd_plots, qcd_score_scan_summary = run_qcd_score_scan(
-            config=config,
-            dataset=dataset,
-            plot_dir=plot_dir,
-            summary_dir=summary_dir,
-            plot_suffix=plot_suffix,
-        )
+        qcd_plots, qcd_score_scan_summary = run_mass_study(run_qcd_score_scan)
         plots.extend(qcd_plots)
 
     tthz_qcd_discriminant_summary: dict[str, Any] | None = None
@@ -1047,14 +1113,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     regressed_mass_mcstat_summary: dict[str, Any] | None = None
     if plot_groups & {"regressed-mass-fine-binning", "regressed-mass-mcstat"}:
         fine_mass_plots, regressed_mass_mcstat_summary = (
-            run_regressed_mass_fine_binning(
-                include_data="regressed-mass-fine-binning" in plot_groups,
-                config=config,
-                dataset=dataset,
-                plot_dir=plot_dir,
-                summary_dir=summary_dir,
-                plot_suffix=plot_suffix,
-            )
+            run_mass_study(run_regressed_mass_fine_binning,
+                           include_data="regressed-mass-fine-binning" in plot_groups, unblinded=unblind_mass)
         )
         plots.extend(fine_mass_plots)
 
@@ -1260,7 +1320,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             score_significance_2d_hierarchical_summary
         ),
         "D_ttHZ_study": d_tthz_summary,
+        **({"ar_veto_working_point": ar_scan["working_point"]} if ar_scan is not None else {}),
         "qcd_score_scan": qcd_score_scan_summary,
+        **({"non_tt_score_scan": non_tt_summary} if non_tt_summary is not None else {}),
         "ttHZ_qcd_discriminant": tthz_qcd_discriminant_summary,
         "regressed_mass_mcstat": regressed_mass_mcstat_summary,
         "ar_score_composition": ar_score_composition_summary,
@@ -1305,6 +1367,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "number_of_files_attempted": dataset.totals["files_attempted"],
         "number_of_files_processed": dataset.totals["files_processed"],
         "number_of_files_missing_tree": dataset.totals["files_missing_tree"],
+        "number_of_zero_byte_files": dataset.totals.get("files_zero_bytes", 0),
         "number_of_events_read": dataset.totals["events_read"],
         "number_of_events_selected": dataset.totals["events_selected"],
         "number_of_events_classified": dataset.totals["events_classified"],
@@ -1380,7 +1443,7 @@ def main() -> None:
             print(f"Summary: {path}")
         return
     if summary.get("operation") == "prepare-data-cache":
-        print("Real-data sideband cache ready.")
+        print(f"Real-data mass histogram cache ready ({summary['data_blinding']}).")
         print(f"Cache: {summary['cache_path']}")
         print(f"Data samples: {', '.join(summary['data_samples'])}")
         print(f"Reused existing cache: {summary['cache_reused']}")

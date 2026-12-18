@@ -187,6 +187,13 @@ def _process_masks(
         ("ttHbb", r"$t\bar{t}H(H\to bb)$", "#fdae61", truth["ttHbb"]),
         ("ttHcc", r"$t\bar{t}H(H\to cc)$", "#d73027", truth["ttHcc"]),
     ]
+    if "single_top" in truth and "qcd" in config.score_names:
+        known = {name for name, *_ in definitions}
+        definitions.extend((e.name, e.label, e.color, truth[e.name])
+                           for e in config.truth_categories if e.name not in known)
+    elif "single_top" in truth:
+        definitions = [(entry.name, entry.label, entry.color, truth[entry.name])
+                       for entry in config.truth_categories]
     groups = [
         {"name": name, "label": label, "color": PEPPER_COLORS.get(name, color), "mask": np.asarray(mask, dtype=bool)}
         for name, label, color, mask in definitions
@@ -251,7 +258,9 @@ def _plot_mass_stack(
     score_threshold: float,
     *,
     qcd_cut: float = 0.01,
+    veto_label: str = "QCD",
     variance: np.ndarray | None = None,
+    mass_label: str = "Target FatJet regressed mass (generic) (GeV)",
 ) -> None:
     _setup_style()
     plt.style.use(hep.style.CMS)
@@ -266,12 +275,12 @@ def _plot_mass_stack(
     ax.set_ylim(0.0, max(float(np.max(overlay)), 1.0) * 1.8
                 if variance is not None else float(np.max(overlay)) * 1.8)
     ax.set_xlim(float(bins[0]), float(bins[-1]))
-    ax.set_xlabel("Target FatJet regressed mass (generic) (GeV)")
+    ax.set_xlabel(mass_label)
     ax.set_ylabel("Events")
     ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
     ax.yaxis.get_offset_text().set_x(-0.09)
     ax.text(0.02, 0.97, config.plot_options.get("study_label", "0L V4") + " diagnostic\n"
-            f"$s_{{QCD}}<{qcd_cut:.3f}$, $s_{{ttHZ}}>{score_threshold:.2f}$",
+            f"$s_{{{veto_label}}}<{qcd_cut:.3f}$, $s_{{ttHZ}}>{score_threshold:.2f}$",
             transform=ax.transAxes, va="top", fontsize="small")
     ax.legend(frameon=False, ncol=2, fontsize=8.5, loc="upper right",
               borderpad=0.1, columnspacing=0.2, labelspacing=0.1, handlelength=1.0)

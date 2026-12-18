@@ -327,7 +327,8 @@ def _format_conditional_summary(payload: dict[str, Any]) -> str:
         "=== Conditional QCD-Veto Study ===",
         f"Channel: {payload['channel']}",
         "Weight: sample_norm * abs(weight)",
-        "No final QCD-veto threshold is selected.",
+        (payload["interpretation"] if "ar_ttHcc_best_cut" in payload
+         else "No final QCD-veto threshold is selected."),
         "",
         "ttHZ cut | qcd cut | eff ttHcc | eff ttHbb | eff ttZ | eff ttjets | eff qcd | Z ttHcc | Z ttHbb",
     ]
@@ -369,7 +370,7 @@ def run_conditional_qcd_veto(
             dataset,
             ["ttLF", "ttcj", "ttcc", "tt2c", "ttbj", "ttbb", "tt2b"],
         ),
-        "qcd": _truth_union_mask(config, dataset, ["qcd"]),
+        "qcd": _truth_union_mask(config, dataset, config.qcd_scan_truth_names),
     }
     global_baselines = {
         name: float(np.sum(weights[mask & valid])) for name, mask in group_masks.items()
@@ -476,6 +477,10 @@ def run_conditional_qcd_veto(
             "standalone QCD-veto threshold."
         ),
     }
+    if config.analysis_regions.auto_veto:
+        cut = config.qcd_score_scan.reference_threshold
+        payload["ar_ttHcc_best_cut"] = cut
+        payload["interpretation"] = f"Mass-inclusive AR ttHcc working point: score_qcd < {cut:g}."
     write_json(summary_dir / "qcd_veto_conditional.json", payload)
     write_text(
         summary_dir / "qcd_veto_conditional.txt",

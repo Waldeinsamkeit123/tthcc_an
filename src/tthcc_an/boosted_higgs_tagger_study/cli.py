@@ -188,7 +188,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-branch", default=None, help="Event-weight branch. Defaults to study.weight_branch from config.")
     parser.add_argument("--disable-event-weights", action="store_true")
     parser.add_argument("--skip-plots", action="store_true")
-    parser.add_argument("--topw-phase", choices=("calibrate", "evaluate"), default="calibrate")
+    parser.add_argument("--topw-phase", choices=("calibrate", "evaluate", "correlate-tqq", "contour-tqq"), default="calibrate",
+                        help="correlate-tqq fills D0 vs D_Tqq; contour-tqq fills D_Tqq vs Xbb/(Xbb+Xcc) for the v3 strategy plot.")
     parser.add_argument("--topw-calibration", default=None,
                         help="Frozen x_discriminator_calibration.json from the Top/W first pass.")
     parser.add_argument("--topw-max-events-per-file", type=int, default=None,

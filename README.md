@@ -886,6 +886,38 @@ Neff=sumw^2/sumw2 <10 is a diagnostic warning; zero passing MC does not prove
 zero physical background. No independent-jet Bernoulli error or bootstrap is
 claimed because jets from one event are correlated. No new nominal is selected.
 
+The ROC legends include the existing grid-approximated AUC. CMS labels display
+one `Simulation`. Dedicated D0/D_Tqq comparisons are saved as
+`migration__D0__D_Tqq__{0.01,0.02}.png`,
+`mass_sculpting__<group>__<region>__D0__D_Tqq.png`, and
+`pt_dependence__<group>__D0__D_Tqq.png`, retaining the previous comparisons.
+`--plot-only` updates plots without rewriting numerical summaries or caches.
+
+Old evaluation caches have D_Tqq mass/pT/migration statistics but lack the paired
+D0/D_Tqq density. They cannot reconstruct that density from marginal histograms.
+The optional `--topw-phase correlate-tqq --topw-calibration <frozen JSON>` pass
+reads the same ROOT population with the same validity/weights, accumulating only
+baseline bookkeeping and the paired density. It supports ordinary chunk export
+and merge, validates the full frozen file population, and writes the independent
+`correlation_tqq_input.npz` plus three
+`correlation__D0__D_Tqq__<truth>.png` plots. Existing calibration/evaluation results
+are preserved. Evaluation plot-only automatically uses this supplement when
+present and rejects mismatched provenance. New evaluation caches include this
+paired density directly. For an old production, generate supplement jobs with:
+
+```bash
+python scripts/submit_boosted_higgs_tagger_condor.py --config "$cfg" \
+  --outdir "$out" --workflow-mode chunked --files-per-chunk 20 \
+  --condor-dir condor/boosted_topw_correlate_tqq_v1 \
+  --request-memory "8 GB" --merge-request-memory "8 GB" \
+  --submit-mode eossubmit -- --topw-phase correlate-tqq \
+  --topw-calibration "$out/summaries/x_discriminator_calibration.json"
+```
+
+This generates files only. Submit the generated DAG explicitly when ROOT
+rereading/batch submission is authorized. After merge, the regular evaluation
+plot-only command also redraws the supplementary correlations without ROOT I/O.
+
 ## Outputs
 
 For a standard run, the output directory contains:
@@ -1334,6 +1366,64 @@ python scripts/run_nn_study.py \
   --max-files-per-sample 1 \
   --outdir /tmp/nn_study_2024_1l_v1_smoke
 ```
+
+### 2024 NN V7.1 (0L and 1L, MC only)
+
+```bash
+python -u scripts/run_nn_v6_cleanedjet_mc.py 0l --v7-1
+python -u scripts/run_nn_v6_cleanedjet_mc.py 1l --v7-1
+```
+
+The `nn_study_2024_{0l,1l}_v7p1_dtqqwp_pretraingenflat.json` configs use the
+channel's own `mc/events` and `mc/gen_sumws.json`, Pepper Run 3 cross sections
+and 109.95 fb⁻¹. Add `--from-cache` to either command to redraw from its prepared MC cache.
+
+With `analysis_regions.auto_veto` enabled, the mass-inclusive scan starts from
+`score_ttHZ >= 0.75` before applying a veto. The smallest threshold maximizing
+ttHcc `S/sqrt(S+B)` on the configured score grid (0 to 1 in steps of 0.005) sets
+`score_qcd < cut` in 0L or `score_non_tt < cut` in 1L. The scan uses
+`sample_norm * abs(weight)` and counts all other selected MC as background.
+The baseline log-x plot marks this cut. The mass studies and conditional ttHZ
+composition use it, and the multi-cut diagnostic grids include it as a comparison point.
+Inclusive and AR score distributions remain available before the veto.
+
+Each output directory contains `summaries/ar_veto_working_point.json`, a
+`score_*__significance__ttHZ_ge_0p75__mass_inclusive.csv` scan table and the
+matching plots under `plots/qcd_score_scan/` or `plots/non_tt_score_scan/`.
+
+### 2024 NN V6 (0L)
+
+Use `config/nn_study/nn_study_2024_0l_v6.json` for the Pepper production using the x2p-regressed AK8 mass in training and inference. The 39 MC samples, truth groups, native scores, TT stitching, comparison cuts and weight conventions follow the 0L V5 study. All cuts act on the stored V6 scores.
+
+Both V6 channels read nominal `<dataset>_merged_<part>.root` files from the Pepper `*_v6_merged` directory for MC and data. Pepper applied its luminosity and dataset cross section during merging. The MC reader divides out that factor before applying the existing study normalization. Private Data/MC diagnostics then apply the physical signed-weight normalization once. When switching from the per-chunk input, rebuild the event and mass-data caches with `--force`. Refresh the 0L QCD and ttHZ score-data caches separately for each blinding mode. After sourcing LCG, run `bash scripts/rerun_nn_study_v6.sh 0l` or `bash scripts/rerun_nn_study_v6.sh 1l` for the complete cache replacement and redraw, including the configured private data products.
+
+```bash
+cfg=config/nn_study/nn_study_2024_0l_v6.json
+python scripts/run_nn_study.py --config "$cfg" --prepare-cache
+python scripts/run_nn_study.py --config "$cfg" --from-cache
+python scripts/run_nn_study.py --config "$cfg" --from-cache --only regressed-mass-mcstat
+python scripts/run_nn_study.py --config "$cfg" --prepare-data-cache
+python scripts/run_nn_study.py --config "$cfg" --from-cache --only regressed-mass-fine-binning
+```
+
+The MC cache contains both measured mass branches. Generic and x2p sculpting PNGs include the physical branch name in their filename. Companion window scans, fine mass stacks, MC-stat plots and blinded Data/MC panels are under `outputs/nn_study_2024_0l_v6/regressed_mass_x2p/`. These use the x2p branch for MC and observed sidebands and have independent observed histogram caches. The V5 score-diagnostic commands below also accept the V6 config. In private unblinded diagnostics the score distributions are mass inclusive, and each process shape study plots both masses. The QCD-only sculpting population selects source samples labelled QCD.
+
+### 2024 NN V6 (1L)
+
+Use `config/nn_study/nn_study_2024_1l_v6.json` for the three native scores `score_ttHZ`, `score_ttjets` and `score_non_tt`. V6 uses the X2P-regressed AK8 mass during training and evaluation. The MC study uses the 85 datasets in the 1L V6 production, the Pepper 2024 luminosity of 109.95 fb⁻¹ and the numeric cross sections in `config/nn_study/crosssections_2024_1l_v6.json`, evaluated from the Pepper file recorded in `normalization.xsec_source`. MC study weights are `sample_norm * abs(weight)`.
+
+The study assigns truth by source dataset. The ttHcc and ttHbb samples and the hadronic decays of dedicated ttZ form ttHZ. The stitched tt continuum and the five associated ttX backgrounds form ttjets. W+jets, DY/Z+jets, single top, dibosons and QCD form non-tt. The fine-truth plots keep those processes separate. The non-tt scan retains `score_non_tt < cut` on a linear grid from 0 to 1. The AR selection is `score_ttHZ >= 0.70`. The configurable `regressed_mass_fine_binning.veto_cut` of 0.30 applies only to the fine mass stack, sideband and MC-stat diagnostics.
+
+```bash
+nn=(python scripts/run_nn_study.py --config config/nn_study/nn_study_2024_1l_v6.json)
+"${nn[@]}" --prepare-cache
+"${nn[@]}" --from-cache
+"${nn[@]}" --from-cache --only fine-truth-stacks regressed-mass-mcstat
+"${nn[@]}" --prepare-data-cache
+"${nn[@]}" --from-cache --only regressed-mass-fine-binning
+```
+
+To repeat only the linear non-tt veto efficiency, yields and AR mass-window significance, run `"${nn[@]}" --from-cache --only non-tt-score-scan`. Generic and X2P use their respective mass values for sculpting and for the inclusive 100–150 GeV window edges. X2P window plots and fine stacks are in `regressed_mass_x2p/` under the V6 output. For 1L V6, `--prepare-data-cache` fills both mass histograms in one traversal of Muon and EGamma. With the configured `data_blinding` value of `unblinded`, every mass bin from 50 to 200 GeV includes observed events passing the score cuts, including events at 100 and 150 GeV. For each mass definition the private cache, PNGs and detailed summaries are under `plots/ttHZ_non_tt_discriminant/private_unblinded/`. Adding `--data-blinding sidebands` to both the preparation and plotting commands selects the separate blinded outputs. The baseline non-tt Data/Pred. plot from the nominal Pepper histogram is already in `1L_v6/hists/NNEvaluation/1L/score_non_tt_NNEvaluation_1L.png` under the Pepper production.
 
 ### 2024 NN V5 (0L and 1L)
 

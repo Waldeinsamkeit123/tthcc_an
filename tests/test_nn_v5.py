@@ -37,6 +37,26 @@ def load_config(channel: str, version: int = 5):
 
 
 class V5StudyTest(unittest.TestCase):
+    def test_v6_mass_windows_select_independent_events(self) -> None:
+        from types import SimpleNamespace
+        from tthcc_an.nn_study.score_significance import build_significance_mass_window_selection
+
+        base = load_config("0l", 6)
+        alternate = base.additional_mass_config()
+        self.assertIsNone(load_config("0l", 5).additional_mass_config())
+        self.assertEqual(base.samples, load_config("0l", 5).samples)
+        x2p = "TargetFatJet_regressed_mass_x2p"
+        self.assertEqual(alternate.regressed_mass_branch, x2p)
+        self.assertEqual(alternate.qcd_data_mc["mass_branch"], x2p)
+        self.assertNotEqual(_data_cache_path(base), _data_cache_path(alternate))
+        jets = SimpleNamespace(truth_index=np.zeros(4), analysis_columns={
+            MASS: np.array([100, 150, 80, np.nan]), x2p: np.array([90, np.nan, 100, 150]),
+        })
+        for config, mask in [(base, [1, 1, 0, 0]), (alternate, [0, 0, 1, 1])]:
+            selected, meta = build_significance_mass_window_selection(config=config, dataset=jets)
+            np.testing.assert_equal(selected, mask)
+            self.assertEqual(meta["branch"], config.regressed_mass_branch)
+
     def test_configs_preserve_native_studies_and_separate_versions(self) -> None:
         for channel in ("0l", "1l"):
             with self.subTest(channel=channel), patch(
@@ -138,6 +158,40 @@ class V5StudyTest(unittest.TestCase):
             xsec_file=str(directory / "xsecs.json"), lumi_fb=1.0,
         )
         return config, load_nn_dataset(config)
+
+    def test_merged_weight_undoes_pepper_factor_before_study_normalization(self) -> None:
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            config, reference = self._synthetic(directory, "0l")
+            merged = replace(config, lumi_fb=2.0,
+                             merged_weight_normalization={"lumi_fb": 5., "xsec_file": config.xsec_file})
+            dataset = load_nn_dataset(merged)
+            np.testing.assert_allclose(dataset.raw_weight, reference.raw_weight / 5.)
+            np.testing.assert_allclose(dataset.signed_weight, reference.raw_weight * 2. / 5.)
+            np.testing.assert_allclose(dataset.analysis_weight, np.abs(dataset.signed_weight))
+
+    def test_zero_byte_skips_are_audited_and_rechecked(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config, reference = self._synthetic(root, "1l")
+            empty = root / "placeholder.root"
+            empty.touch()
+            sample = config.samples[0]
+            config = replace(config, samples=[replace(sample, files=[str(empty), *sample.files])])
+            dataset = load_nn_dataset(config)
+            self.assertEqual(dataset.totals["files_zero_bytes"], 1)
+            self.assertEqual(dataset.sample_summaries[0]["zero_byte_paths"], [str(empty)])
+            np.testing.assert_array_equal(dataset.analysis_weight, reference.analysis_weight)
+            cache = resolve_cache_path(config, None)
+            write_nn_cache(config=config, dataset=dataset, cache_path=cache)
+            validate_nn_cache(config=config, cache_path=cache, check_input_files=True)
+            with self.assertRaisesRegex(ValueError, "All ROOT inputs"):
+                load_nn_dataset(replace(config, samples=[replace(sample, files=[str(empty)])]))
+            empty.write_bytes(b"bad")
+            with self.assertRaises(OSError):
+                load_nn_dataset(config)
+            with self.assertRaisesRegex(ValueError, "Previously empty"):
+                validate_nn_cache(config=config, cache_path=cache, check_input_files=True)
 
     def test_native_only_root_cache_and_input_separation(self) -> None:
         for channel in ("0l", "1l"):

@@ -7,7 +7,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .definitions import TRUTH_LABEL_ORDER, TRUTH_LABEL_TO_CODE, PROCESS_DISPLAY_ORDER
+from .definitions import (
+    GLOBALPART3_CONTOUR_CATEGORIES, GLOBALPART3_CONTOUR_HIST_BINS,
+    PROCESS_DISPLAY_ORDER, TRUTH_LABEL_ORDER, TRUTH_LABEL_TO_CODE,
+)
 
 RAW_NAMES = ("Xbb", "Xcc", "QCD", "Xcs", "Xqq", "TopbWqq", "TopbWq", "TopbWev", "TopbWmv", "TopbWtauhv")
 BRANCHES = {name: "FatJet_globalParT3_" + name for name in RAW_NAMES}
@@ -91,13 +94,26 @@ def add_hist(target, index, values):
         target[:, j] += np.bincount(index, weights=values[:, j], minlength=target.shape[0])
 
 
+def tqq_contour_cut(cuts):
+    return next(cut for cut in cuts if cut["score"] == "D_Tqq"
+                and cut["mode"] == "fixed_mistag" and cut["target"] == 0.02)
+
+
 def new_arrays(settings, phase, cuts):
+    if phase == "contour-tqq":
+        bins = GLOBALPART3_CONTOUR_HIST_BINS
+        groups = len(GLOBALPART3_CONTOUR_CATEGORIES)
+        return {"tqq_xy": np.zeros((groups, bins, bins)),
+                "tqq_regions": np.zeros((groups, 3))}  # rejected, Hcc, Hbb
     g, n = len(GROUPS), int(settings["grid_points"])
     arrays = {"population": np.zeros((g, 4)), "historical": np.zeros((g, 3, 4)),
               "legacy_baseline": np.zeros((g, 3, 4)), "legacy_population": np.zeros((g, 4)),
               "audit": np.zeros((len(RAW_NAMES)*3+5, 4))}
     if phase == "calibrate":
         arrays["score_hist"] = np.zeros((6, g, 3, n, 4))
+        return arrays
+    arrays["correlation_tqq"] = np.zeros((3, int(settings["score_bins"]), int(settings["score_bins"]), 4))
+    if phase == "correlate-tqq":
         return arrays
     c = len(cuts)
     arrays.update({
@@ -119,6 +135,19 @@ AUDIT_NAMES = tuple(n+":"+r for n in RAW_NAMES for r in ("nonfinite", "negative"
 
 def accumulate(arrays, settings, phase, cuts, data):
     scores, y, common, failures, score_valid = score_values(data["raw"])
+    if phase == "contour-tqq":
+        x = scores["D_Tqq"].astype(float)
+        cut = tqq_contour_cut(cuts)
+        passed = x >= cut["threshold"]
+        ycc = y <= settings["y_split"]
+        edges = np.linspace(0, 1, GLOBALPART3_CONTOUR_HIST_BINS + 1)
+        for i, category in enumerate(GLOBALPART3_CONTOUR_CATEGORIES):
+            keep = common & np.isin(data["truth"], category["truth_codes"])
+            w = data["weight"]
+            arrays["tqq_xy"][i] += np.histogram2d(x[keep], y[keep], bins=(edges, edges), weights=w[keep])[0]
+            for j, region in enumerate((~passed, passed & ycc, passed & ~ycc)):
+                arrays["tqq_regions"][i, j] += w[keep & region].sum(dtype=np.float64)
+        return
     m = measures(data["weight"], data["signed"])
     gm = group_masks(data["truth"], data["process"])
     for i, name in enumerate(AUDIT_NAMES):
@@ -146,6 +175,16 @@ def accumulate(arrays, settings, phase, cuts, data):
                     keep = common & group & region
                     idx = np.searchsorted(grid, score[keep].astype(float), side="right")-1
                     add_hist(arrays["score_hist"][j,i,r], idx, m[keep])
+        return
+    nb = int(settings["score_bins"])
+    categories = [data["truth"]==PURE[0],data["truth"]==PURE[1],np.isin(data["truth"],NONHIGGS)]
+    for name,key in (("D_Tqq","correlation_tqq"),("D_ThadW","correlation")):
+        if key not in arrays:continue
+        for i,group in enumerate(categories):
+            keep = common & group
+            for k in range(4):
+                arrays[key][i,:,:,k] += np.histogram2d(scores["D0"][keep],scores[name][keep],bins=nb,range=[[0,1],[0,1]],weights=m[keep,k])[0]
+    if phase == "correlate-tqq":
         return
     # Event IDs are local indices of complete tree batches, never stored event numbers.
     event = data["event"]
@@ -184,12 +223,9 @@ def accumulate(arrays, settings, phase, cuts, data):
                     arrays["shape"][ci+1,i,r,:,field] += np.histogram(data["mass"][keep], bins=settings["mass_edges"], weights=m[keep,field])[0]
                 pt_idx = np.searchsorted(settings["pt_edges"],data["pt"][keep],side="right")
                 add_hist(arrays["pt"][ci+1,i,r],pt_idx,m[keep])
-    nb = int(settings["score_bins"])
-    categories = [data["truth"]==PURE[0],data["truth"]==PURE[1],np.isin(data["truth"],NONHIGGS)]
     for i,group in enumerate(categories):
         keep = common & group
         for k in range(4):
-            arrays["correlation"][i,:,:,k] += np.histogram2d(scores["D0"][keep],scores["D_ThadW"][keep],bins=nb,range=[[0,1],[0,1]],weights=m[keep,k])[0]
             for j,name in enumerate(("D0","D_ThadW")):
                 arrays["plane"][j,i,:,:,k] += np.histogram2d(scores[name][keep],y[keep],bins=nb,range=[[0,1],[0,1]],weights=m[keep,k])[0]
 

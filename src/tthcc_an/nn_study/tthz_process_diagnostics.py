@@ -12,7 +12,7 @@ import numpy as np
 from tthcc_an.nn_study.cache import load_nn_cache, validate_nn_cache
 from tthcc_an.nn_study.plotting import _save, _setup_style
 from tthcc_an.nn_study.qcd_data_mc import (
-    MASS, _data_histograms, _mc_weights, _nullable, _output_paths, _plot,
+    _mc_coverage, _data_histograms, _mc_weights, _nullable, _output_paths, _plot,
     _ratios, _restrict_private_directory, _selection_masks, _settings, _tthz_contexts,
 )
 from tthcc_an.nn_study.qcd_process_diagnostics import (
@@ -59,7 +59,7 @@ def _paths(config, blinding, mc_only):
     return root, summaries, cache
 
 
-def _plot_fractions(path, rows, definitions, context_label, config):
+def _plot_fractions(path, rows, definitions, context_label, config, note="Incomplete MC prediction"):
     _setup_style()
     fig, ax = plt.subplots(figsize=(10, 6.5), dpi=150)
     thresholds = [row["tthz_threshold"] for row in rows[1:]]
@@ -73,7 +73,7 @@ def _plot_fractions(path, rows, definitions, context_label, config):
     ax.set_xlabel("score_ttHZ > threshold")
     ax.set_ylabel("Fraction of included MC yield")
     ax.legend(ncol=3, fontsize=9, frameon=False, loc="upper right")
-    ax.text(.02, .97, context_label + "\nIncomplete MC prediction", transform=ax.transAxes, va="top", fontsize=10)
+    ax.text(.02, .97, context_label + "\n" + note, transform=ax.transAxes, va="top", fontsize=10)
     ax.margins(y=.3)
     ax.grid(alpha=.2)
     hep.cms.label(data=False, llabel="Simulation", ax=ax, year=config.year, com=config.energy_tev, fontsize=15)
@@ -103,11 +103,14 @@ def run_tthz_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
     cache_config = replace(config, analysis_branches=[b for b in config.analysis_branches if b != MSD])
     metadata = validate_nn_cache(config=cache_config, cache_path=mc_cache_path, check_input_files=False)
     columns = metadata["stored_arrays"]["analysis_columns"]
-    branches = [MASS] + ([MSD] if MSD in columns else [])
+    mass_branch = config.regressed_mass_branch
+    extra_mass = config.regressed_mass_fine_binning.get("additional_mass_branch")
+    branches = [mass_branch] + ([extra_mass] if extra_mass else []) + ([MSD] if MSD in columns else [])
     dataset, metadata = load_nn_cache(config=cache_config, cache_path=mc_cache_path,
                                       score_names=["qcd", "ttHZ"], analysis_branches=branches)
     weights, qcd, vjets, samples, lumi = _mc_weights(config, dataset, options)
     masks, definitions = _process_groups(config, dataset, qcd, vjets)
+    coverage = _mc_coverage(config, samples)
     plot_dir, summary_dir, data_path = _paths(config, blinding, mc_only)
     data, data_status = None, {"status": "not_requested"}
     if not mc_only:
@@ -138,13 +141,13 @@ def run_tthz_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
         histograms = _score_histograms(score, weights, masks, context, score_edges, logarithmic=False)
         suffix = "" if name == "baseline" else "__" + name
         path = plot_dir / f"ttHZ_cut__cumulative_process_fractions{suffix}.png"
-        _plot_fractions(path, rows, definitions, label, config)
+        _plot_fractions(path, rows, definitions, label, config, note=coverage["mc_coverage_label"])
         plots.append(str(path))
         entry = {"label": label, "qcd_cut": cut, "tthz_histogram_cut": None,
                  "mc_selection": "process-stage baseline, no mass/flavour cut; optional QCD condition only",
                  "score_histograms": histograms, "cumulative_scan": rows, "fraction_plot": str(path), "data_mc": None}
         if data is not None:
-            selected = context & _selection_masks(score, dataset.analysis_columns[MASS], options, blinding)["baseline"]
+            selected = context & _selection_masks(score, dataset.analysis_columns[mass_branch], options, blinding)["baseline"]
             hists = _score_histograms(score, weights, masks, selected, score_edges, logarithmic=False)
             observed = np.asarray(data["histograms"][name]["sumw"])
             ratios = {}
@@ -154,7 +157,7 @@ def run_tthz_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
                                "mc_relative_stat": _nullable(band), "invalid_bins": np.flatnonzero(~valid).tolist(),
                                "nonpositive_ratio_bins_omitted_on_log_axis": np.flatnonzero(valid & (ratio <= 0)).tolist()}
             low, high = options["blind_mass_range"]
-            summary = {"blinding": blinding, "selection_label": label, "score_bin_edges": score_edges.tolist(),
+            summary = {"mc_coverage_label": coverage["mc_coverage_label"], "blinding": blinding, "mass_branch": mass_branch, "selection_label": label, "score_bin_edges": score_edges.tolist(),
                        "mass_selection_label": (f"Mass sidebands only ({low:g}-{high:g} GeV excluded)" if blinding == "sidebands"
                                                 else "PRIVATE: mass-inclusive, unblinded"),
                        "mass_selection": f"mass < {low:g} OR mass > {high:g}" if blinding == "sidebands" else "none",
@@ -171,8 +174,11 @@ def run_tthz_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
             entry["data_mc"] = summary
         contexts[name] = entry
     shapes = {}
-    variables = [("regressed_mass_generic", dataset.analysis_columns[MASS], mass_edges, "TargetFatJet regressed mass generic [GeV]"),
+    variables = [(mass_branch.removeprefix("TargetFatJet_"), dataset.analysis_columns[mass_branch], mass_edges, config.regressed_mass_label),
                  ("score_qcd", dataset.scores["qcd"], np.linspace(0, 1, int(settings["qcd_shape_bins"]) + 1), "score_qcd")]
+    if extra_mass:
+        variables.append((extra_mass.removeprefix("TargetFatJet_"), dataset.analysis_columns[extra_mass],
+                          mass_edges, "Target FatJet regressed mass (x2p) (GeV)"))
     if MSD in branches:
         variables.append(("msoftdrop", dataset.analysis_columns[MSD], mass_edges, "TargetFatJet soft-drop mass [GeV]"))
     for process in ("ttLF", "ttc", "ttb", "QCD_multijet"):
@@ -190,19 +196,15 @@ def run_tthz_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
             study["plot"] = str(path)
             shapes[process][name] = study
             plots.append(str(path))
-    available = {p.name for p in Path(config.input_location).iterdir() if p.is_dir()}
-    missing = [] if np.any(masks["single_top"]) else ["single top absent from cached population"]
-    missing.extend(["additional ttV coverage not complete", "ttH non-bb outside configured ttHcc not complete"])
     payload = {
         "schema_version": 1, "operation": "tthz-process-diagnostics", "data_status": data_status,
         "blinding": None if mc_only else blinding, "score_branch": "score_ttHZ", "direction": ">",
         "thresholds": [None, *settings["thresholds"]], "shape_thresholds": [None, *settings["shape_thresholds"]],
         "thresholds_are_final_wp": False, "score_bin_edges": score_edges.tolist(), "xscale": "linear",
         "process_definitions": definitions,
-        "source_grouping": "TTto*/TTTo*/TTBBto* family intersected with fine ttLF/c/b truth; ttH*, ttZ* and ST_/ST-/TBbarQ/TbarBQ by source; QCD-/QCD_ multijet only; Wto2Q/Zto2Q/WJets/ZJets/DY are Vjets; all remaining events are Other non-QCD",
+        "source_grouping": "TTto*/TTTo*/TTBBto* family intersected with fine ttLF/c/b truth; ttH*, ttZ* and ST_/ST-/TBbarQ/TbarBQ/TWminus/TbarWplus by source; QCD-/QCD_ multijet only; W/Z+jets (hadronic, leptonic and invisible) are Vjets; all remaining events are Other non-QCD",
         "sum_definitions": "nonQCD_MC = all groups except QCD_multijet; allMC = nonQCD_MC + QCD_multijet; disjoint, exhaustive",
-        "included_samples": samples, "available_mc_not_in_cache": sorted(available - {s['name'] for s in samples} - set(options["data_samples"])),
-        "prediction_complete": False, "missing_processes": missing,
+        "included_samples": samples, **coverage,
         "mc_weight": "signed stored process weight * lumi_fb * xsec_fb / gen_sumw; no data normalization",
         "weight_provenance": options["weight_provenance"], "correction_limitations": options["correction_limitations"],
         "luminosity_fb": lumi, "normalization_config": options["normalization_config"],
@@ -219,9 +221,9 @@ def run_tthz_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
     stem = "ttHZ_process_diagnostics" + ("__mc_only" if mc_only else "")
     json_path = summary_dir / f"{stem}.json"
     write_json(json_path, payload)
-    lines = ["ttHZ process diagnostics: incomplete MC prediction; no closure fit or chosen working point",
+    lines = ["ttHZ process diagnostics: " + coverage["mc_coverage_label"] + "; no closure fit or chosen working point",
              payload["mc_weight"], "Data status: " + json.dumps(data_status),
-             "Definitions: " + json.dumps(definitions), "Missing/limitations: " + "; ".join(missing + options["correction_limitations"]),
+             "Definitions: " + json.dumps(definitions), "Missing/limitations: " + "; ".join(coverage["missing_processes"] + options["correction_limitations"]),
              "Data and MC share the stated blinding mask in Data/MC panels; MC-only compositions and shapes retain mass SR.",
              "context ttHZ_cut process events sumw efficiency fraction_allMC fraction_nonQCD sumw2 Neff"]
     for name, entry in contexts.items():

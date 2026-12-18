@@ -59,7 +59,9 @@ class RegressedMassFineBinningTest(unittest.TestCase):
         names = ["ttHcc", "ttHbb", "ttZqq", "ttZcc", "ttZbb", "ttLF",
                  "ttcj", "tt2c", "ttcc", "ttbj", "tt2b", "ttbb", "qcd"]
         config = SimpleNamespace(truth_names=names, year="2024", lumi_fb=109.08,
-                                 energy_tev=13.6, plot_options={})
+                                 energy_tev=13.6, plot_options={},
+                                 regressed_mass_branch="TargetFatJet_regressed_mass_generic",
+                                 regressed_mass_label="Target FatJet regressed mass (generic) (GeV)")
         dataset = SimpleNamespace(
             truth_index=np.asarray([12, 12, 0, 0]),
             sample_index=np.asarray([0, 0, 1, 1]),

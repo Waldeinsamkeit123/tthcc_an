@@ -12,7 +12,7 @@ import numpy as np
 from tthcc_an.nn_study.cache import load_nn_cache, validate_nn_cache
 from tthcc_an.nn_study.plotting import _save, _setup_style
 from tthcc_an.nn_study.qcd_data_mc import (
-    MASS, _data_histograms, _histogram, _mc_weights, _nullable, _output_paths,
+    _mc_coverage, _data_histograms, _histogram, _mc_weights, _nullable, _output_paths,
     _plot, _ratios, _restrict_private_directory, _selection_masks, _settings,
 )
 from tthcc_an.nn_study.reporting import write_json, write_text
@@ -40,7 +40,7 @@ def _process_groups(config, dataset, qcd, vjets):
             source_groups.append("ttH")
         elif lower.startswith("ttz"):
             source_groups.append("ttZ")
-        elif lower.startswith(("st_", "st-", "tbbarq", "tbarbq")):
+        elif lower.startswith(("st_", "st-", "tbbarq", "tbarbq", "twminus", "tbarwplus")):
             source_groups.append("single_top")
         else:
             source_groups.append("other")
@@ -244,13 +244,16 @@ def run_qcd_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
                    "--prepare-cache --force")
         raise ValueError(f"MC cache unavailable: {error}\nAfter checking inputs, prepare explicitly with: {command}") from error
     columns = metadata["stored_arrays"]["analysis_columns"]
-    branches = [MASS] + ([MSD] if MSD in columns else [])
-    if MASS not in columns or not {"qcd", "ttHZ"} <= set(metadata["stored_arrays"]["scores"]):
-        raise ValueError("V5 MC cache needs score_qcd, score_ttHZ and regressed mass; prepare it explicitly first.")
+    mass_branch = config.regressed_mass_branch
+    extra_mass = config.regressed_mass_fine_binning.get("additional_mass_branch")
+    branches = [mass_branch] + ([extra_mass] if extra_mass else []) + ([MSD] if MSD in columns else [])
+    if mass_branch not in columns or not {"qcd", "ttHZ"} <= set(metadata["stored_arrays"]["scores"]):
+        raise ValueError("MC cache needs score_qcd, score_ttHZ and regressed mass; prepare it explicitly first.")
     dataset, metadata = load_nn_cache(config=cache_config, cache_path=mc_cache_path,
                                       score_names=["qcd", "ttHZ"], analysis_branches=branches)
     weights, qcd, vjets, samples, lumi = _mc_weights(config, dataset, options)
     masks, definitions = _process_groups(config, dataset, qcd, vjets)
+    coverage = _mc_coverage(config, samples)
     plot_dir = config.outdir / "plots" / "qcd_process_diagnostics"
     summary_dir = config.outdir / "summaries"
     data, data_path, data_status = None, None, {"status": "not_requested"}
@@ -278,7 +281,10 @@ def run_qcd_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
     baseline_hists = _score_histograms(score, weights, masks, baseline, log_edges)
     plots, shapes = [], {}
     variables = [("score_ttHZ", dataset.scores["ttHZ"], score_edges, "score_ttHZ"),
-                 ("regressed_mass_generic", dataset.analysis_columns[MASS], mass_edges, "TargetFatJet regressed mass generic [GeV]")]
+                 (mass_branch.removeprefix("TargetFatJet_"), dataset.analysis_columns[mass_branch], mass_edges, config.regressed_mass_label)]
+    if extra_mass:
+        variables.append((extra_mass.removeprefix("TargetFatJet_"), dataset.analysis_columns[extra_mass],
+                          mass_edges, "Target FatJet regressed mass (x2p) (GeV)"))
     if MSD in branches:
         variables.append(("msoftdrop", dataset.analysis_columns[MSD], mass_edges, "TargetFatJet soft-drop mass [GeV]"))
     for process in TT_TRUTHS:
@@ -295,7 +301,7 @@ def run_qcd_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
             plots.append(str(path))
     data_mc = None
     if data is not None:
-        selection = _selection_masks(dataset.scores["ttHZ"], dataset.analysis_columns[MASS], options, blinding)["baseline"]
+        selection = _selection_masks(dataset.scores["ttHZ"], dataset.analysis_columns[mass_branch], options, blinding)["baseline"]
         hists = _score_histograms(score, weights, masks, selection, log_edges)
         observed = np.asarray(data["histograms"]["baseline"]["sumw"])
         ratios = {}
@@ -305,7 +311,7 @@ def run_qcd_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
                            "mc_relative_stat": _nullable(band), "invalid_bins": np.flatnonzero(~valid).tolist(),
                            "nonpositive_ratio_bins_omitted_on_log_axis": np.flatnonzero(valid & (ratio <= 0)).tolist()}
         low, high = options["blind_mass_range"]
-        data_mc = {"blinding": blinding, "selection_label": "Baseline", "log10_bin_edges": log_edges.tolist(),
+        data_mc = {"mc_coverage_label": coverage["mc_coverage_label"], "blinding": blinding, "mass_branch": mass_branch, "selection_label": "Baseline", "log10_bin_edges": log_edges.tolist(),
                    "mass_selection_label": (f"Mass sidebands only ({low:g}-{high:g} GeV excluded)" if blinding == "sidebands"
                                             else "PRIVATE: mass-inclusive, unblinded"),
                    "selection": f"mass < {low:g} OR mass > {high:g}" if blinding == "sidebands" else "baseline only",
@@ -321,18 +327,12 @@ def run_qcd_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
             {**hists[key], **definitions[key]} for key in masks if definitions[key]["status"] == "present"])
         data_mc["plot"] = str(path)
         plots.append(str(path))
-    available = {p.name for p in Path(config.input_location).iterdir() if p.is_dir()}
-    missing = []
-    if not np.any(masks["single_top"]):
-        missing.append("single top absent from cached population")
-    missing.extend(["additional ttV coverage not complete", "ttH non-bb outside configured ttHcc not complete"])
     payload = {
         "schema_version": 1, "operation": "qcd-process-diagnostics", "data_status": data_status,
         "process_definitions": definitions,
-        "source_grouping": "TTto*/TTTo*/TTBBto* family intersected with fine ttLF/c/b truth; ttH*, ttZ* and ST_/ST-/TBbarQ/TbarBQ by source; QCD-/QCD_ multijet only; Wto2Q/Zto2Q/WJets/ZJets/DY are Vjets; all remaining events (including unmatched ttbar truth) are Other non-QCD",
+        "source_grouping": "TTto*/TTTo*/TTBBto* family intersected with fine ttLF/c/b truth; ttH*, ttZ* and ST_/ST-/TBbarQ/TbarBQ/TWminus/TbarWplus by source; QCD-/QCD_ multijet only; W/Z+jets (hadronic, leptonic and invisible) are Vjets; all remaining events (including unmatched ttbar truth) are Other non-QCD",
         "sum_definitions": "nonQCD_MC = all groups except QCD_multijet; allMC = nonQCD_MC + QCD_multijet; groups disjoint and exhaustive",
-        "included_samples": samples, "available_mc_not_in_cache": sorted(available - {s['name'] for s in samples} - set(options["data_samples"])),
-        "prediction_complete": False, "missing_processes": missing,
+        "included_samples": samples, **coverage,
         "correction_limitations": options["correction_limitations"], "weight_provenance": options["weight_provenance"],
         "mc_weight": "signed stored process weight * lumi_fb * xsec_fb / gen_sumw; no data normalization",
         "luminosity_fb": lumi, "normalization_config": options["normalization_config"],
@@ -351,10 +351,10 @@ def run_qcd_process_diagnostics(*, config, mc_cache_path, blinding="sidebands",
     stem = "qcd_process_diagnostics" + ("__mc_only" if mc_only else "")
     json_path = summary_dir / f"{stem}.json"
     write_json(json_path, payload)
-    lines = ["QCD process diagnostics: incomplete MC prediction, no closure fit", payload["mc_selection"],
+    lines = ["QCD process diagnostics: " + coverage["mc_coverage_label"] + ", no closure fit", payload["mc_selection"],
              payload["mc_weight"], "Data status: " + json.dumps(data_status),
              "Process definitions: " + json.dumps(definitions),
-             "Missing/coverage limitations: " + "; ".join(missing + options["correction_limitations"]),
+             "Missing/coverage limitations: " + "; ".join(coverage["missing_processes"] + options["correction_limitations"]),
              "msoftdrop: " + payload["msoftdrop_status"],
              "cut process raw_events sumw sumw2 Neff fraction_nonQCD fraction_allMC"]
     for row in payload["cut_compositions"]:

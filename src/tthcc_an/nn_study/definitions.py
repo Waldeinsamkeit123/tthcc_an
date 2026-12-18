@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from tthcc_an.nn_study.config import NnTruthCategory
+
+
+@lru_cache(maxsize=256)
+def _compiled_mask(expression: str):
+    return compile(expression.lstrip(" \t"), "<NN study mask>", "eval")
 
 
 def evaluate_mask(expression: str, columns: dict[str, np.ndarray], size: int) -> np.ndarray:
@@ -13,7 +19,7 @@ def evaluate_mask(expression: str, columns: dict[str, np.ndarray], size: int) ->
     namespace: dict[str, Any] = dict(columns)
     namespace["np"] = np
     try:
-        value = eval(expression, {"__builtins__": {}}, namespace)
+        value = eval(_compiled_mask(expression), {"__builtins__": {}}, namespace)
     except NameError as exc:
         raise KeyError(f"Unknown branch in configured expression '{expression}': {exc}") from exc
     mask = np.asarray(value, dtype=bool)

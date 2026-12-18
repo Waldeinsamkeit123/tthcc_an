@@ -26,9 +26,9 @@ GROUP_TRUTHS = {
 }
 
 
-def _group_masks(config: NnStudyConfig, dataset: NnDataset) -> dict[str, np.ndarray]:
+def _group_masks(config: NnStudyConfig, dataset: NnDataset, group_truths) -> dict[str, np.ndarray]:
     missing = sorted(
-        {name for names in GROUP_TRUTHS.values() for name in names}
+        {name for names in group_truths.values() for name in names}
         - set(config.truth_names)
     )
     if missing:
@@ -39,7 +39,7 @@ def _group_masks(config: NnStudyConfig, dataset: NnDataset) -> dict[str, np.ndar
     indices = {name: config.truth_names.index(name) for name in config.truth_names}
     return {
         group: np.isin(dataset.truth_index, [indices[name] for name in names])
-        for group, names in GROUP_TRUTHS.items()
+        for group, names in group_truths.items()
     }
 
 
@@ -106,11 +106,18 @@ def build_detailed_low_score_scan(
             True,
         ),
     )
-    masks = _group_masks(config, dataset)
+    group_truths = {**GROUP_TRUTHS, "qcd": config.qcd_scan_truth_names}
+    masks = _group_masks(config, dataset, group_truths)
     global_yields = {
         name: float(np.sum(weights[eligible & mask]))
         for name, mask in masks.items()
     }
+    thresholds = list(LOW_SCORE_THRESHOLDS)
+    candidates = list(CANDIDATE_THRESHOLDS)
+    if config.analysis_regions.auto_veto:
+        cut = config.qcd_score_scan.reference_threshold
+        thresholds = sorted(set(thresholds) | {cut})
+        candidates = sorted(set(candidates) | {cut})
     stages: dict[str, Any] = {}
     for stage_name, selection, stage_mask, mass_applied in stage_specs:
         stage_yields = {
@@ -118,7 +125,7 @@ def build_detailed_low_score_scan(
             for name, mask in masks.items()
         }
         rows = []
-        for threshold in (None, *LOW_SCORE_THRESHOLDS):
+        for threshold in (None, *thresholds):
             selected = stage_mask if threshold is None else stage_mask & (score < threshold)
             total_yield = float(np.sum(weights[selected]))
             groups = {}
@@ -276,7 +283,7 @@ def build_detailed_low_score_scan(
     )
     validation = {
         "thresholds_strictly_ordered": bool(
-            np.all(np.diff(LOW_SCORE_THRESHOLDS) > 0.0)
+            np.all(np.diff(thresholds) > 0.0)
         ),
         "event_counts_and_weighted_yields_monotonic": bool(monotonic),
         "significances_finite_and_nonnegative": bool(
@@ -302,7 +309,7 @@ def build_detailed_low_score_scan(
         raise ValueError("Detailed low-score QCD scan validation failed.")
 
     return {
-        "thresholds": list(LOW_SCORE_THRESHOLDS),
+        "thresholds": thresholds,
         "cut_semantics": "keep score_qcd < threshold",
         "weighting": "sample_norm * abs(raw event weight)",
         "global_efficiency_reference": (
@@ -311,9 +318,9 @@ def build_detailed_low_score_scan(
         ),
         "stage_efficiency_reference": "Each stage before the score_qcd cut.",
         "significance": "S/sqrt(S+B); B is every other selected MC event.",
-        "group_truth_categories": GROUP_TRUTHS,
+        "group_truth_categories": group_truths,
         "stages": stages,
-        "candidate_thresholds": list(CANDIDATE_THRESHOLDS),
+        "candidate_thresholds": candidates,
         "candidate_comparison": {
             stage_name: [
                 next(
@@ -321,7 +328,7 @@ def build_detailed_low_score_scan(
                     for row in stages[stage_name]["rows"]
                     if row["threshold"] == threshold
                 )
-                for threshold in CANDIDATE_THRESHOLDS
+                for threshold in candidates
             ]
             for stage_name in ("ar", "ar_mass_window")
         },
@@ -383,7 +390,8 @@ def build_logx_distribution(
             "logarithmic bin."
         ),
         "weighting": "sample_norm * abs(raw event weight)",
-        "reference_lines": [0.05, 0.075, 0.10],
+        "reference_lines": ([config.qcd_score_scan.reference_threshold]
+                            if config.analysis_regions.auto_veto else [0.05, 0.075, 0.10]),
         "score_qcd_nonpositive_event_count": int(np.sum(nonpositive)),
         "score_qcd_nonpositive_weighted_yield": float(np.sum(weights[nonpositive])),
         "positive_underflow_event_count": int(np.sum(underflow)),
@@ -397,16 +405,12 @@ def build_logx_distribution(
 
 def format_detailed_low_score_scan(scan: dict[str, Any]) -> list[str]:
     lines = []
-    titles = {
-        "inclusive": "inclusive",
-        "ar": "score_ttHZ >= 0.70",
-        "ar_mass_window": "score_ttHZ >= 0.70 + mass window",
-    }
     for stage_name, stage in scan["stages"].items():
+        title = "inclusive" if stage_name == "inclusive" else stage["selection"]
         lines.extend(
             [
                 "",
-                f"=== Detailed low-score scan: {titles[stage_name]} ===",
+                f"=== Detailed low-score scan: {title} ===",
                 f"Selection before qcd cut: {stage['selection']}",
                 "Efficiencies are relative to this stage before the qcd cut.",
                 "cut     eff_cc eff_bb eff_Z  eff_ttj eff_qcd qcd/Bcc qcd/all "

@@ -81,6 +81,41 @@ class TopWTest(unittest.TestCase):
         accumulate(b,self.settings,"calibrate",[],d)
         self.assertEqual(b["legacy_population"][:8,0].sum()-b["population"][:8,0].sum(),1)
 
+    def test_tqq_correlation_uses_paired_jets_and_common_validity(self):
+        d=self.data();d["raw"]["Xqq"][0]=1.1
+        a=new_arrays(self.settings,"correlate-tqq",[])
+        accumulate(a,self.settings,"correlate-tqq",[],d)
+        scores,_,valid,_,_=score_values(d["raw"])
+        for i,truths in enumerate(([PURE[0]],[PURE[1]],NONHIGGS)):
+            keep=valid & np.isin(d["truth"],truths)
+            expected=np.histogram2d(scores["D0"][keep],scores["D_Tqq"][keep],
+                                    bins=10,range=[[0,1],[0,1]],weights=d["weight"][keep])[0]
+            np.testing.assert_allclose(a["correlation_tqq"][i,:,:,1],expected)
+        self.assertNotIn("event",a)
+        self.assertNotIn("shape",a)
+
+    def test_tqq_contour_uses_y_and_counts_regions_before_binning(self):
+        d = self.data()
+        scores, y, valid, *_ = score_values(d["raw"])
+        # This Hcc jet sits exactly on both cuts.
+        cut = float(scores["D_Tqq"][3])
+        self.assertEqual(y[3], np.float32(.80))
+        cuts = [{"mode": "fixed_mistag", "score": "D_Tqq", "target": .02, "threshold": cut}]
+        arrays = new_arrays(self.settings, "contour-tqq", cuts)
+        accumulate(arrays, self.settings, "contour-tqq", cuts, d)
+        edges = np.linspace(0, 1, 151)
+        for i, truth in enumerate(([PURE[1]], [PURE[0]], NONHIGGS)):
+            keep = valid & np.isin(d["truth"], truth)
+            x = scores["D_Tqq"][keep].astype(float)
+            weights = d["weight"][keep]
+            expected, *_ = np.histogram2d(x, y[keep], bins=(edges, edges), weights=weights)
+            np.testing.assert_array_equal(arrays["tqq_xy"][i], expected)
+            tagged = x >= cut
+            hcc = y[keep] <= .80
+            np.testing.assert_array_equal(arrays["tqq_regions"][i], [
+                weights[~tagged].sum(), weights[tagged & hcc].sum(), weights[tagged & ~hcc].sum()
+            ])
+
     def test_ties_grid_executable_cuts_and_matched_envelopes(self):
         a=new_arrays(self.settings,"calibrate",[]);d=self.data()
         accumulate(a,self.settings,"calibrate",[],d)
@@ -209,6 +244,57 @@ class TopWTest(unittest.TestCase):
         self.assertEqual(sample_file_patterns(new["samples"][0],new["study"]),
                          [new["study"]["input_location"]+"/"+new["samples"][0]["name"]+"/*.root"])
         self.assertNotEqual(ref["study"]["outdir"],new["study"]["outdir"])
+
+    def test_correlation_supplement_and_read_only_plotting(self):
+        path,payload=self.fixture_config();self.run_args(path)
+        out=self.root/"output";cal=out/"summaries/x_discriminator_calibration.json"
+        self.run_args(path,"--topw-phase","evaluate","--topw-calibration",str(cal))
+        meta,arrays=load_payloads([out/"plot_input.npz"])
+        expected=arrays.pop("correlation_tqq")
+        save_payload(out/"plot_input.npz",meta,arrays)  # Existing production cache schema.
+        tracked=[out/"plot_input.npz",out/"calibration_input.npz",*list((out/"summaries").glob("*")),*list((out/"tables").glob("*"))]
+        before={p:p.read_bytes() for p in tracked}
+        chunks=[]
+        for i,sample in enumerate(payload["samples"]):
+            p=deepcopy(payload);p["samples"]=[sample];cp=self.root/f"pair{i}.json";cp.write_text(json.dumps(p))
+            chunk=self.root/f"pair{i}.npz";chunks.append(str(chunk))
+            self.run_args(cp,"--topw-phase","correlate-tqq","--topw-calibration",str(cal),"--export-chunk",str(chunk))
+        with self.assertRaisesRegex(ValueError,"population differs"):
+            self.run_args(path,"--topw-calibration",str(cal),"--merge-chunks",chunks[0])
+        self.run_args(path,"--topw-calibration",str(cal),"--merge-chunks",*chunks)
+        paired,extra=load_payloads([out/"correlation_tqq_input.npz"])
+        np.testing.assert_allclose(extra["correlation_tqq"],expected)
+        with patch("uproot.open",side_effect=AssertionError("cached redraw opened ROOT")):
+            for name in ("calibration_input.npz","plot_input.npz","correlation_tqq_input.npz"):
+                self.run_args(path,"--plot-only","--plot-input",str(out/name),"--topw-calibration",str(cal))
+        self.assertEqual(before,{p:p.read_bytes() for p in tracked})
+        paired["calibration_hash"]="wrong";save_payload(out/"correlation_tqq_input.npz",paired,extra)
+        with self.assertRaisesRegex(ValueError,"supplement differs"):
+            self.run_args(path,"--plot-only","--plot-input",str(out/"plot_input.npz"),"--topw-calibration",str(cal))
+
+    def test_plot_labels_auc_and_tqq_outputs(self):
+        import matplotlib.pyplot as plt
+        from tthcc_an.boosted_higgs_tagger_study import topw_reporting as reporting
+        d=self.data();a=new_arrays(self.settings,"calibrate",[])
+        accumulate(a,self.settings,"calibrate",[],d);cuts=select_cuts(a,self.settings)
+        meta={"cuts":cuts};hists,roc=reporting.histogram_curves(a,self.settings)
+        captured={}
+        def capture(fig,path):
+            texts=[t.get_text() for ax in fig.axes for t in ax.texts]
+            self.assertFalse(any("Simulation Simulation" in t for t in texts))
+            self.assertEqual(sum(t.count("Simulation") for t in texts),1)
+            captured[path.name]=[line.get_label() for line in fig.axes[0].lines]
+            plt.close(fig)
+        with patch.object(reporting,"savefig",side_effect=capture):
+            reporting.plot_calibration(self.root,a,meta,self.settings,{},roc)
+            e=new_arrays(self.settings,"evaluate",cuts);accumulate(e,self.settings,"evaluate",cuts,d)
+            rows,_,_=reporting.evaluation_tables(e,meta,self.settings)
+            reporting.plot_evaluation(self.root,e,meta,self.settings,rows)
+        for name in SCORES:
+            self.assertIn(f"{name} (AUC ≈ {roc['hcc_pure'][name]['AUC_grid_approximation']:.4f})",captured['roc__hcc_pure.png'])
+        for name in ("correlation__D0__D_Tqq__hbb_pure.png","migration__D0__D_Tqq__0.02.png",
+                     "mass_sculpting__hbb_pure__Hbb__D0__D_Tqq.png","pt_dependence__hbb_pure__D0__D_Tqq.png"):
+            self.assertIn(name,captured)
 
 
 if __name__=="__main__":unittest.main()

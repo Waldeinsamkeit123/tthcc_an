@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ast import literal_eval
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +11,7 @@ import numpy as np
 import uproot
 
 from tthcc_an.config_loader import load_json_maybe_with_comments
-from tthcc_an.nn_study.config import NnSample, NnStudyConfig
+from tthcc_an.nn_study.config import NnSample, NnStudyConfig, load_pepper_json, pepper_xsec_fb
 from tthcc_an.nn_study.definitions import classify_truth_categories, evaluate_mask
 
 
@@ -42,12 +43,12 @@ def _load_normalization_metadata(config: NnStudyConfig) -> tuple[dict[str, float
     if not xsec_path.exists():
         raise FileNotFoundError(f"Cross-section file does not exist: {xsec_path}")
     gen_sumw_payload = load_json_maybe_with_comments(gen_sumw_path)
-    xsec_payload = load_json_maybe_with_comments(xsec_path)
+    xsec_payload = load_pepper_json(xsec_path)
     gen_sumw_map = {
         str(dataset): float(value["gen_sumw"] if isinstance(value, dict) else value)
         for dataset, value in gen_sumw_payload.items()
     }
-    xsec_map = {str(dataset): float(value) for dataset, value in xsec_payload.items()}
+    xsec_map = {s.dataset: pepper_xsec_fb(xsec_payload, s.dataset) for s in config.samples if s.dataset in xsec_payload}
     return gen_sumw_map, xsec_map
 
 
@@ -102,6 +103,7 @@ def _empty_dataset(
         sample_summaries=[],
         totals={
             "files_discovered": 0,
+            "files_zero_bytes": 0,
             "files_attempted": 0,
             "files_processed": 0,
             "files_missing_tree": 0,
@@ -157,6 +159,8 @@ def load_nn_dataset(
         else analysis_branches
     )
     gen_sumw_map, xsec_map = _load_normalization_metadata(config)
+    merged = config.merged_weight_normalization
+    merged_xsecs = load_pepper_json(merged["xsec_file"]) if merged else None
     requested = config.requested_branches_for(
         score_names=loaded_score_names,
         analysis_branches=loaded_analysis_branches,
@@ -199,6 +203,7 @@ def load_nn_dataset(
             "label": sample.label,
             "sample_selection": sample.selection,
             "files_discovered": len(sample.files),
+            "zero_byte_paths": [],
             "files_attempted": 0,
             "files_processed": 0,
             "files_missing_tree": 0,
@@ -218,6 +223,11 @@ def load_nn_dataset(
             "analysis_weight_sum": 0.0,
             "signed_weight_sum": 0.0,
         }
+        if merged:
+            merge_factor = merged["lumi_fb"] * pepper_xsec_fb(merged_xsecs, sample.dataset) / gen_sumw
+            if not np.isfinite(merge_factor) or merge_factor == 0:
+                raise ValueError(f"Invalid merged MC normalization for {sample.dataset}")
+            summary["input_merge_factor"] = merge_factor
         fine_unclassified: Counter[tuple[Any, ...]] = Counter()
         coarse_unclassified: Counter[tuple[Any, ...]] = Counter()
         print(
@@ -225,18 +235,42 @@ def load_nn_dataset(
             f"{len(sample.files)} files discovered",
             flush=True,
         )
+        seen_chunks = {}
+        if config.deduplicate_pepper_chunks:
+            summary["duplicate_event_files"] = []
         valid_files = 0
         for path in sample.files:
             if config.max_files_per_sample is not None and valid_files >= config.max_files_per_sample:
                 break
             summary["files_attempted"] += 1
             totals["files_attempted"] += 1
-            with uproot.open(path) as root_file:
+            try:
+                source = uproot.open(path)
+            except OSError as error:
+                # Stat only failed opens to avoid an extra EOS lookup for every good file.
+                if error.errno is not None or Path(path).stat().st_size != 0:
+                    raise
+                summary["zero_byte_paths"].append(str(path))
+                totals["files_zero_bytes"] += 1
+                print(f"Skipping zero-byte ROOT file: {path}", flush=True)
+                continue
+            with source as root_file:
                 if config.tree_name not in root_file:
                     summary["files_missing_tree"] += 1
                     totals["files_missing_tree"] += 1
                     continue
                 tree = root_file[config.tree_name]
+                if config.deduplicate_pepper_chunks and tree.num_entries:
+                    source_name, start, stop = literal_eval(str(root_file["identifier"]))
+                    # Redirectors can differ for the same CMS logical file.
+                    prefix, marker, suffix = source_name.partition("/store/")
+                    chunk = (marker + suffix if marker else prefix, start, stop)
+                    if chunk in seen_chunks:
+                        if seen_chunks[chunk] != tree.num_entries:
+                            raise ValueError(f"Inconsistent event counts for duplicate chunk in {path}")
+                        summary["duplicate_event_files"].append(str(path))
+                        continue
+                    seen_chunks[chunk] = tree.num_entries
                 valid_files += 1
                 summary["files_processed"] += 1
                 totals["files_processed"] += 1
@@ -244,7 +278,7 @@ def load_nn_dataset(
                 if missing:
                     raise KeyError(f"Missing branches in {path}: {', '.join(missing)}")
 
-                for arrays in tree.iterate(requested, library="ak", step_size=config.uproot_step_size):
+                for arrays in tree.iterate(requested, library="ak", how=dict, step_size=config.uproot_step_size):
                     size = len(arrays[requested[0]])
                     summary["events_read"] += size
                     totals["events_read"] += size
@@ -258,8 +292,9 @@ def load_nn_dataset(
                         continue
                     selected_columns = {name: values[mask] for name, values in columns.items()}
                     selected = int(np.sum(mask))
+                    truth_columns = {**selected_columns, "sample_label": np.asarray(sample.label)}
                     truth_index, truth_match_count, _ = classify_truth_categories(
-                        config.truth_categories, selected_columns, selected
+                        config.truth_categories, truth_columns, selected
                     )
                     if config.uses_distinct_prediction_truth:
                         (
@@ -268,7 +303,7 @@ def load_nn_dataset(
                             _,
                         ) = classify_truth_categories(
                             config.prediction_truth_categories,
-                            selected_columns,
+                            truth_columns,
                             selected,
                         )
                     else:
@@ -278,7 +313,7 @@ def load_nn_dataset(
                     if config.diagnostic_truth_categories:
                         _, _, diagnostic_masks = classify_truth_categories(
                             config.diagnostic_truth_categories,
-                            selected_columns,
+                            truth_columns,
                             selected,
                         )
                     classified = truth_index >= 0
@@ -307,6 +342,9 @@ def load_nn_dataset(
                     raw_weight = np.asarray(
                         selected_columns[config.weight_branch], dtype=np.float64
                     )
+                    if merged:
+                        # Pepper's merged weight already includes its own luminosity and cross section.
+                        raw_weight = raw_weight / merge_factor
                     analysis_weight = sample_norm * np.abs(raw_weight)
                     signed_weight = sample_norm * raw_weight
                     for branch, score_name in score_by_branch.items():
@@ -355,6 +393,8 @@ def load_nn_dataset(
                         n_coarse_multiply_assigned
                     )
 
+        if sample.files and len(summary["zero_byte_paths"]) == len(sample.files):
+            raise ValueError(f"All ROOT inputs for {sample.name} are zero bytes.")
         totals["files_discovered"] += len(sample.files)
         summary["fine_unclassified_diagnostics"] = _format_unclassified_diagnostics(
             fine_unclassified, config.truth_branches

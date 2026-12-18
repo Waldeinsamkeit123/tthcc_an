@@ -416,14 +416,15 @@ def _format_summary(payload: dict[str, Any]) -> str:
             )
     lines.extend(["", "Representative working points:"])
     for row in payload["representative_points"]:
+        veto_group = "non_tt" if "non_tt" in row["group_efficiencies"] else "qcd"
         lines.append(
             f"  A={row['x_threshold']:g}, B={row['y_threshold']:g}: "
-            f"eff(ttHcc/ttHbb/ttZ/ttjets/qcd)="
+            f"eff(ttHcc/ttHbb/ttZ/ttjets/{veto_group})="
             f"{row['group_efficiencies'].get('ttHcc', 0.0):.5g}/"
             f"{row['group_efficiencies'].get('ttHbb', 0.0):.5g}/"
             f"{row['group_efficiencies'].get('ttZ', 0.0):.5g}/"
             f"{row['group_efficiencies'].get('ttjets', 0.0):.5g}/"
-            f"{row['group_efficiencies'].get('qcd', 0.0):.5g}; "
+            f"{row['group_efficiencies'].get(veto_group, 0.0):.5g}; "
             f"Z(ttHcc/ttHbb)="
             f"{row['signals'].get('ttHcc', {}).get('significance', 0.0):.6g}/"
             f"{row['signals'].get('ttHbb', {}).get('significance', 0.0):.6g}"
@@ -678,7 +679,7 @@ def run_score_significance_2d(
             value_format=".3f",
         )
         plots.append(str(path))
-    for group_name in ("ttHcc", "qcd", "ttjets"):
+    for group_name in ("ttHcc", "qcd", "non_tt", "ttjets"):
         if group_name not in group_efficiencies:
             continue
         path = output_dir / f"{stem}__{group_name}__efficiency{plot_suffix}"

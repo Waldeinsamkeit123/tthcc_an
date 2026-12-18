@@ -67,7 +67,7 @@ def process_root(args,raw_payload,settings,calibration):
     phase=args.topw_phase
     cuts=[]
     calibration_hash=None
-    if phase=="evaluate":
+    if phase in ("evaluate","correlate-tqq","contour-tqq"):
         if calibration is None or calibration["phase"]!="calibrate":raise ValueError("Evaluate requires --topw-calibration from the first pass")
         if calibration["definition_hash"]!=definition_hash:raise ValueError("Calibration definition differs from evaluation")
         cuts=calibration["cuts"]
@@ -166,10 +166,17 @@ def run_topw(args):
             expected={s["name"]:(s.get("dataset",s["name"]),s.get("process",s["name"])) for s in payload["samples"]}
             actual={s["name"]:(s["dataset"],s["process"]) for s in meta["samples"]}
             if expected!=actual:raise ValueError("Merged sample population differs from configuration")
-        if meta["phase"]=="evaluate":
+        if meta["phase"] in ("evaluate","correlate-tqq","contour-tqq"):
             if calibration is None:raise ValueError("Merged/plot-only evaluation requires --topw-calibration")
             if meta["calibration_hash"]!=calibration["calibration_hash"] or meta["files"]!=calibration["files"]:
                 raise ValueError("Evaluation file population differs from calibration (incomplete merge or changed inputs)")
+        supplement=Path(args.outdir)/"correlation_tqq_input.npz"
+        if meta["phase"]=="evaluate" and "correlation_tqq" not in arrays and supplement.exists():
+            paired,extra=load_payloads([supplement])
+            if (paired["phase"]!="correlate-tqq" or paired["definition_hash"]!=meta["definition_hash"]
+                    or paired["calibration_hash"]!=meta["calibration_hash"] or paired["files"]!=meta["files"]):
+                raise ValueError("D_Tqq correlation supplement differs from evaluation cache")
+            arrays["correlation_tqq"]=extra["correlation_tqq"]
     else:
         meta,arrays=process_root(args,payload,settings,calibration)
     if args.export_chunk:

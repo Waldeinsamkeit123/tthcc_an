@@ -136,6 +136,14 @@ def cache_definition(
         },
         "max_files_per_sample": config.max_files_per_sample,
     }
+    if config.deduplicate_pepper_chunks:
+        definition["deduplicate_pepper_chunks"] = True
+    if config.merged_weight_normalization:
+        merged = config.merged_weight_normalization
+        definition["normalization"].update({
+            "merged_lumi_fb": merged["lumi_fb"], "merged_xsec_file": merged["xsec_file"],
+            "merged_xsec_sha256": source_hash(merged["xsec_file"], "merged_xsec_file", "merged_xsec_sha256"),
+        })
     if config.uses_distinct_prediction_truth:
         prediction_truths = [
             {"name": truth.name, "expression": truth.expression}
@@ -394,6 +402,11 @@ def validate_nn_cache(
                 "NN-study discovered input-file set differs from the cache; "
                 "rebuild with --prepare-cache --force."
             )
+        for sample in metadata["sample_summaries"]:
+            for path in sample.get("zero_byte_paths", []):
+                if Path(path).stat().st_size != 0:
+                    raise ValueError(f"Previously empty input has changed: {path}; "
+                                     "rebuild with --prepare-cache --force.")
     return metadata
 
 

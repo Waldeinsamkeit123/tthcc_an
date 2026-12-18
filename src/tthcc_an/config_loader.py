@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
 import glob
 import json
+import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -109,10 +112,32 @@ def load_json_maybe_with_comments(path: str | Path | None) -> dict[str, Any]:
     return json.loads(strip_json_line_comments(resolved_path.read_text(encoding="utf-8")))
 
 
+def _eos_root_files(directory: Path) -> list[str]:
+    try:
+        names = os.listdir(directory)
+    except OSError as exc:
+        if exc.errno != errno.E2BIG:
+            raise
+        # EOS FUSE cannot list some large streams (e.g. 2024 EGamma).
+        parts = directory.parts
+        remote = (Path("/eos/user") / parts[2].removeprefix("home-") / Path(*parts[3:])
+                  if parts[2].startswith("home-") else directory)
+        listing = subprocess.run(["eos", "root://eosuser.cern.ch", "ls", str(remote)],
+                                 check=True, capture_output=True, text=True)
+        names = listing.stdout.splitlines()
+    return sorted(str(directory / name) for name in names
+                  if name.endswith(".root") and not name.startswith("."))
+
+
 def expand_file_patterns(patterns: list[str]) -> list[str]:
     files: list[str] = []
     for pattern in patterns:
-        matches = sorted(glob.glob(pattern))
+        path = Path(pattern)
+        if (pattern.startswith(("/eos/user/", "/eos/home-")) and path.name == "*.root"
+                and not glob.has_magic(str(path.parent))):
+            matches = _eos_root_files(path.parent)
+        else:
+            matches = sorted(glob.glob(pattern))
         if matches:
             files.extend(matches)
             continue

@@ -363,6 +363,9 @@ def plot_qcd_working_point_distribution(
     reference_threshold: float | None,
     normalize: bool,
     xscale: str = "log",
+    xlabel: str = r"$\mathrm{score}_{\mathrm{QCD}}$",
+    cut_label: str | None = None,
+    energy_tev: float | None = None,
 ) -> None:
     _setup_style()
     fig, ax = plt.subplots(dpi=150, figsize=(7.0, 5.2))
@@ -391,7 +394,7 @@ def plot_qcd_working_point_distribution(
             color="tab:red",
             linestyle="--",
             linewidth=1.6,
-            label=rf"reference cut $={reference_threshold:g}$",
+            label=cut_label or rf"reference cut $={reference_threshold:g}$",
         )
         rejected_label_x = (
             np.sqrt(reference_threshold * float(bins[-1]))
@@ -400,7 +403,7 @@ def plot_qcd_working_point_distribution(
         )
         ax.text(
             rejected_label_x,
-            0.58,
+            0.16 if xscale == "split_linear" else 0.58,
             "rejected",
             color="firebrick",
             fontsize=9,
@@ -408,11 +411,29 @@ def plot_qcd_working_point_distribution(
             va="center",
             transform=ax.get_xaxis_transform(),
         )
-    ax.set_xscale(xscale)
+    if xscale == "split_linear":
+        # Each side of the working point occupies half the axis, linear within each side.
+        cut = reference_threshold
+        if cut is None or not (bins[0] == 0 < cut < bins[-1] == 1):
+            raise ValueError("Split-linear score plot requires a cut inside [0, 1].")
+
+        def forward(x):
+            return np.where(x <= cut, 0.5 * x / cut, 0.5 + 0.5 * (x - cut) / (1 - cut))
+
+        def inverse(u):
+            return np.where(u <= 0.5, 2 * cut * u, cut + 2 * (1 - cut) * (u - 0.5))
+
+        ax.set_xscale("function", functions=(forward, inverse))
+        ticks = inverse(np.linspace(0, 1, 9))
+        ax.set_xticks(ticks, [f"{value:g}" for value in ticks])
+    else:
+        ax.set_xscale(xscale)
     ax.set_yscale("log")
     ax.set_xlim(float(bins[0]), float(bins[-1]))
-    ax.set_xlabel(r"$\mathrm{score}_{\mathrm{QCD}}$")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel("Fraction of events" if normalize else "Total expected events")
+    if xscale == "split_linear":
+        ax.set_ylabel("Fraction of events per bin")
     ax.grid(alpha=0.18, which="both")
     ax.legend(
         frameon=False,
@@ -421,7 +442,8 @@ def plot_qcd_working_point_distribution(
         columnspacing=1.0,
         handlelength=1.8,
     )
-    hep.cms.label(data=False, ax=ax)
+    cms_kwargs = {} if energy_tev is None else {"com": energy_tev}
+    hep.cms.label(data=False, ax=ax, **cms_kwargs)
     _save(fig, outpath)
 
 
@@ -432,6 +454,7 @@ def plot_qcd_logx_distribution(
     histograms: dict[str, np.ndarray],
     groups: list[NnQcdScoreGroup],
     reference_lines: list[float],
+    working_point: float | None = None,
 ) -> None:
     _setup_style()
     fig, ax = plt.subplots(dpi=150, figsize=(7.2, 5.2))
@@ -446,12 +469,15 @@ def plot_qcd_logx_distribution(
             linewidth=1.8,
             label=group.label,
         )
+    if working_point is not None:
+        ax.axvline(working_point, color="firebrick", linestyle="--", linewidth=1.1,
+                   label=f"AR ttHcc optimum {working_point:g}")
     for value, linestyle, color, label, height in (
         (0.05, ":", "darkorange", "candidate 0.05", 0.79),
         (0.075, "-.", "steelblue", "nominal 0.075", 0.87),
         (0.10, "--", "firebrick", "reference 0.10", 0.95),
     ):
-        if value not in reference_lines:
+        if working_point is not None or value not in reference_lines:
             continue
         ax.axvline(value, color=color, linestyle=linestyle, linewidth=1.1)
         ax.text(
@@ -635,8 +661,9 @@ def plot_qcd_analysis_region_distribution(
 def _qcd_veto_axis_ticks(
     veto_threshold: float, maximum: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    left_ticks = np.asarray([0.025, 0.050, veto_threshold])
-    right_ticks = np.linspace(max(0.20, 2.0 * veto_threshold), maximum, 5)
+    left_ticks = np.linspace(0, veto_threshold, 4)[1:]
+    start = min(max(0.20, 2.0 * veto_threshold), (maximum + veto_threshold) / 2)
+    right_ticks = np.linspace(start, maximum, 5)
     if right_ticks[0] <= veto_threshold:
         raise ValueError("Right QCD-veto ticks must start above the broken-axis boundary.")
     return left_ticks, right_ticks

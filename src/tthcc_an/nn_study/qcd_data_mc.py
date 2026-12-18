@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
 import awkward as ak
@@ -16,8 +15,9 @@ import mplhep as hep
 import numpy as np
 import uproot
 
-from tthcc_an.config_loader import load_json_maybe_with_comments, strip_json_line_comments
+from tthcc_an.config_loader import load_json_maybe_with_comments
 from tthcc_an.nn_study.cache import load_nn_cache
+from tthcc_an.nn_study.config import load_pepper_json, pepper_xsec_fb
 from tthcc_an.nn_study.dataset import _to_numpy
 from tthcc_an.nn_study.plotting import _save, _setup_style
 from tthcc_an.nn_study.reporting import write_json, write_text
@@ -96,16 +96,20 @@ def _restrict_private_directory(directory, options):
         raise PermissionError("Inherited EOS read access remains on private output.")
 
 
+def prepare_private_output(root, options):
+    resolved = root.resolve()
+    if {part.lower() for part in resolved.parts} & {"www", "public", "public_html", "wwwroot", "web"}:
+        raise ValueError("Unblinded results cannot be written under public/web directories.")
+    # EOS checks the direct parent, so protect all three output directories.
+    for directory in (root, root / "summaries", root / "cache"):
+        _restrict_private_directory(directory, options)
+
+
 def _output_paths(config, blinding: str):
     root = config.outdir / "plots" / "qcd_data_mc"
     if blinding == "unblinded":
         root = root / "private_unblinded"
-        resolved = root.resolve()
-        if {part.lower() for part in resolved.parts} & {"www", "public", "public_html", "wwwroot", "web"}:
-            raise ValueError("Unblinded results cannot be written under public/web directories.")
-        # EOS checks the direct parent, so protect all three output directories.
-        for directory in (root, root / "summaries", root / "cache"):
-            _restrict_private_directory(directory, config.qcd_data_mc)
+        prepare_private_output(root, config.qcd_data_mc)
         return root, root / "summaries", root / "cache" / "data_histograms.json"
     return root, config.outdir / "summaries" / "qcd_data_mc", config.outdir / "cache" / "qcd_data_mc__sidebands.json"
 
@@ -171,18 +175,8 @@ def _add_histograms(target, source):
             target["score_quality"][name][key] += value
 
 
-def _load_pepper_json(path):
-    # These Pepper inputs are JSON with line/block comments; preserve quoted paths.
-    text = re.sub(
-        r'"(?:\\.|[^"\\])*"|/\*.*?\*/',
-        lambda match: match[0] if match[0].startswith('"') else " ",
-        Path(path).read_text(), flags=re.S,
-    )
-    return json.loads(strip_json_line_comments(text))
-
-
 def _trigger_definition(config, options):
-    trigger = _load_pepper_json(options["data_trigger_config"])
+    trigger = load_pepper_json(options["data_trigger_config"])
     streams = options["data_samples"]
     if streams != trigger["dataset_trigger_order"] or not streams:
         raise ValueError("Data streams must match the official Pepper trigger priority.")
@@ -208,23 +202,25 @@ def _read_data_file(job):
             raise ValueError(f"Invalid data provenance in {path}")
         cuts = set(ast.literal_eval(str(source["Cutnames"])))
         if not {"Trigger", "HasTargetFatJet", "NNEvaluation"} <= cuts or cuts & FORBIDDEN_CUTS:
-            raise ValueError(f"Expected baseline process-stage V5 data in {path}")
+            raise ValueError(f"Expected baseline process-stage data in {path}")
         tree = source[tree_name]
         if any(name.startswith("cutflags") for name in tree.keys()):
             raise ValueError(f"Unresolved stored baseline flags in {path}")
-        missing = set(DATA_BRANCHES) - set(tree.keys())
+        mass_branch = options.get("mass_branch", MASS)
+        branches = [mass_branch if b == MASS else b for b in DATA_BRANCHES]
+        missing = set(branches) - set(tree.keys())
         if missing:
             raise ValueError(f"Missing data fields in {path}: {sorted(missing)}")
-        arrays = tree.arrays(DATA_BRANCHES, library="ak")
+        arrays = tree.arrays(branches, library="ak")
         if not np.all(ak.to_numpy(arrays["weight"]) == 1):
             raise ValueError(f"Observed data have non-unit weights: {path}")
-        mass = _to_numpy(arrays[MASS], flatten_first=True)
+        mass = _to_numpy(arrays[mass_branch], flatten_first=True)
         tthz = np.asarray(ak.to_numpy(arrays["score_ttHZ"]), dtype=float)
         keep = _selection_masks(tthz, mass, options, blinding)["baseline"]
         # Blinded observations are discarded before any reportable aggregation or ID audit.
         return {
-            name: (mass if name == MASS else np.asarray(ak.to_numpy(arrays[name])))[keep]
-            for name in DATA_BRANCHES if name != "weight"
+            name: (mass if name == mass_branch else np.asarray(ak.to_numpy(arrays[name])))[keep]
+            for name in branches if name != "weight"
         }
 
 
@@ -237,19 +233,13 @@ def _data_histograms(config, options, edges, blinding, path, refresh, *, cache_o
     jobs = []
     digest = hashlib.sha256()
     for stream in options["data_samples"]:
-        directory = Path(config.input_location) / stream
-        if not directory.is_dir():
-            raise FileNotFoundError(f"Missing V5 data stream directory: {directory}")
-        files = sorted(directory.glob("*.root"))
-        if not files:
-            raise FileNotFoundError(f"No data ROOT files in {directory}")
-        for filename in files:
+        for filename in map(Path, config.data_files(stream)):
             info = filename.stat()
             digest.update(f"{filename}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
             jobs.append((filename, stream, config.tree_name, options, blinding))
     definition = {
-        "schema_version": 1, "input_location": config.input_location,
-        "tree": config.tree_name, "branches": DATA_BRANCHES, "trigger": trigger,
+        "schema_version": 1, "input_location": config.data_input_location,
+        "tree": config.tree_name, "branches": [options.get("mass_branch", MASS) if b == MASS else b for b in DATA_BRANCHES], "trigger": trigger,
         "files_sha256": digest.hexdigest(), "files": len(jobs),
         "log10_bin_edges": edges.tolist(), "blinding": blinding,
         "blind_mass_range": options["blind_mass_range"],
@@ -294,7 +284,7 @@ def _data_histograms(config, options, edges, blinding, path, refresh, *, cache_o
                     else:
                         seen[key] = stream
                 score = np.asarray(arrays["score_" + score_name][keep], dtype=float)
-                masks = _data_score_masks(arrays["score_ttHZ"][keep], arrays[MASS][keep],
+                masks = _data_score_masks(arrays["score_ttHZ"][keep], arrays[options.get("mass_branch", MASS)][keep],
                                           arrays["score_qcd"][keep], options, blinding, score_name)
                 for name, mask in masks.items():
                     _add_histograms(histograms[name], _histogram(score[mask], np.ones(np.sum(mask)), edges,
@@ -318,12 +308,27 @@ def _data_histograms(config, options, edges, blinding, path, refresh, *, cache_o
     return result
 
 
+def _mc_coverage(config, samples):
+    names = {s["name"] for s in samples}
+    available = config.available_input_samples() - set(config.qcd_data_mc["data_samples"])
+    omitted = sorted(available - names)
+    missing = [label for label, prefixes in (
+        ("single top", ("TBbarQ", "TbarBQ", "TWminus", "TbarWplus", "ST_", "ST-")),
+        ("additional ttV", ("TTW-", "TTLL_", "TTLNu-")),
+        ("ttH non-bb outside configured ttHcc", ("TTH-HtoNon2B",)),
+    ) if not any(name.startswith(prefixes) for name in names)]
+    complete = names == available and not missing
+    return {"available_mc_not_in_cache": omitted, "missing_processes": missing,
+            "prediction_complete": complete,
+            "mc_coverage_label": f"All {len(names)} production MC datasets" if complete else "Incomplete MC prediction"}
+
+
 def _mc_weights(config, dataset, options):
-    normalization = _load_pepper_json(options["normalization_config"])
+    normalization = load_pepper_json(options["normalization_config"])
     lumi = float(normalization["luminosity"])
     if normalization.get("mc_lumifactors"):
         raise ValueError("This diagnostic expects process weights without luminosity normalization.")
-    xsecs = _load_pepper_json(options["xsec_file"])
+    xsecs = load_pepper_json(options["xsec_file"])
     sums = load_json_maybe_with_comments(config.gen_sumw_file)
     weights = np.empty_like(dataset.raw_weight, dtype=float)
     qcd = np.zeros(weights.shape, dtype=bool)
@@ -336,18 +341,13 @@ def _mc_weights(config, dataset, options):
         sample = definitions[summary["name"]]
         gen = sums[sample.dataset]
         gen = float(gen["gen_sumw"] if isinstance(gen, dict) else gen)
-        xsec = xsecs[sample.dataset]
-        if isinstance(xsec, str):
-            if not re.fullmatch(r"[0-9eE+*/().\s-]+", xsec):
-                raise ValueError(f"Non-arithmetic cross-section expression for {sample.dataset}")
-            xsec = eval(xsec, {"__builtins__": {}})
-        xsec = float(xsec)
+        xsec = pepper_xsec_fb(xsecs, sample.dataset)
         if not np.isfinite(gen) or gen == 0 or not np.isfinite(xsec) or not np.isfinite(lumi) or lumi <= 0:
             raise ValueError(f"Invalid physical normalization for {sample.name}")
         mask = dataset.sample_index == index
         weights[mask] = dataset.raw_weight[mask] * lumi * xsec / gen
         is_qcd = sample.name.startswith(("QCD-", "QCD_"))
-        is_vjets = sample.name.startswith(("Wto2Q", "Zto2Q", "WJets", "ZJets", "DY"))
+        is_vjets = sample.name.startswith(("Wto2Q", "Zto2Q", "WtoENu", "WtoMuNu", "WtoTauNu", "Zto2Nu", "WJets", "ZJets", "DY"))
         qcd[mask] = is_qcd
         vjets[mask] = is_vjets
         table.append({"name": sample.name, "dataset": sample.dataset, "stitching": sample.selection,
@@ -373,6 +373,22 @@ def _nullable(values):
     return [float(value) if np.isfinite(value) else None for value in values]
 
 
+def _unity_crossings(edges, values):
+    """Interpolate Data/MC in log10(score) between adjacent visible bin centers."""
+    centers = (edges[:-1] + edges[1:]) / 2
+    ratio = np.asarray(values, dtype=float)
+    scores = []
+    for i, value in enumerate(ratio):
+        if value == 1:
+            scores.append(float(10 ** centers[i]))
+        elif i and np.isfinite(value) and np.isfinite(ratio[i - 1]):
+            prev = ratio[i - 1]
+            if 0 < prev < 1 < value or 0 < value < 1 < prev:
+                fraction = (1 - prev) / (value - prev)
+                scores.append(float(10 ** (centers[i - 1] + fraction * (centers[i] - centers[i - 1]))))
+    return scores
+
+
 def _plot(path, summary, config, *, process_curves=None):
     _setup_style()
     plt.style.use(hep.style.CMS)
@@ -386,6 +402,8 @@ def _plot(path, summary, config, *, process_curves=None):
     ax.errorbar(centers, data, yerr=np.sqrt(data), fmt="o", color="black", markersize=3, label="Data", zorder=6)
     ratio_positive = []
     upper_max = max(float(np.max(data + np.sqrt(data))), 1.0)
+    crossings = summary.get("unity_crossings", {})
+    crossing_labels = []
     for key, color, label in (("nonQCD_MC", "royalblue", "non-QCD MC"),
                                ("allMC", "orangered", "all MC")):
         prediction = np.asarray(summary[key]["sumw"])
@@ -396,6 +414,13 @@ def _plot(path, summary, config, *, process_curves=None):
         ratio_ax.errorbar(centers[visible], ratio[visible], yerr=error[visible],
                           fmt="o", color=color, markersize=2.6, linewidth=0.9)
         ratio_positive.extend(ratio[visible].tolist())
+        if key in crossings:
+            scores = ", ".join(f"{score:.4g}" for score in crossings[key]) or "no crossing"
+            crossing_labels.append((color, f"Data/{label} = 1   {scores}"))
+            for score in crossings[key]:
+                x = np.log10(score)
+                ax.axvline(x, ymax=0.84, color=color, linestyle=":", linewidth=1)
+                ratio_ax.axvline(x, color=color, linestyle=":", linewidth=1)
         upper_max = max(upper_max, float(np.max(prediction + np.sqrt(variance))))
         if key == "allMC":
             low = np.where(valid, np.maximum(prediction - np.sqrt(variance), 0.1), np.nan)
@@ -416,14 +441,18 @@ def _plot(path, summary, config, *, process_curves=None):
         x = cut if linear else np.log10(cut)
         for axis in (ax, ratio_ax):
             axis.axvline(x, color="0.5", linestyle=":", linewidth=0.8)
-        ax.text(x, 0.52, f"{cut:g}", rotation=90, transform=ax.get_xaxis_transform(),
+        cut_label = f"{cut:g} (tight)" if crossings else f"{cut:g}"
+        ax.text(x, 0.52, cut_label, rotation=90, transform=ax.get_xaxis_transform(),
                 ha="right", va="bottom", fontsize=8, color="0.4")
     ax.set_yscale("log")
     ax.set_ylim(0.1, upper_max * 50)
     ax.set_ylabel("Events / score bin" if linear else "Events / log$_{10}$ score bin")
     ax.legend(loc="upper right", ncol=2, fontsize=10 if process_curves is None else 8, frameon=False)
-    ax.text(0.02, 0.97, summary["selection_label"] + "\n" + summary["mass_selection_label"]
-            + "\nIncomplete MC prediction; " + summary.get("score_selection_label", "no QCD cut"), transform=ax.transAxes,
+    mass_label = summary["mass_selection_label"]
+    if summary.get("blinding") == "sidebands" and config.regressed_mass_branch != MASS:
+        mass_label = "x2p " + mass_label
+    ax.text(0.02, 0.97, summary["selection_label"] + "\n" + mass_label
+            + "\n" + summary["mc_coverage_label"] + "; " + summary.get("score_selection_label", "no QCD cut"), transform=ax.transAxes,
             va="top", fontsize=10)
     hep.cms.label(data=True, llabel="Internal", ax=ax, year=config.year,
                   lumi=f"{summary['luminosity_fb']:g}", com=config.energy_tev, fontsize=15)
@@ -433,7 +462,9 @@ def _plot(path, summary, config, *, process_curves=None):
     ratio_ax.set_ylabel("Data / MC")
     ratio_ax.set_xlabel("score_ttHZ" if linear else r"$\log_{10}(\mathrm{score}_{qcd})$")
     ratio_ax.set_xlim(edges[0], edges[-1])
-    fig.subplots_adjust(left=0.13, right=0.97, bottom=0.11, top=0.90)
+    for row, (color, label) in enumerate(crossing_labels):
+        fig.text(0.13, 0.055 - row * 0.028, label, color=color, fontsize=9)
+    fig.subplots_adjust(left=0.13, right=0.97, bottom=0.19 if crossing_labels else 0.11, top=0.90)
     _save(fig, path)
 
 
@@ -443,13 +474,12 @@ def run_qcd_data_mc(*, config, mc_cache_path, blinding="sidebands", allow_unblin
     if selection not in {"baseline", "tthz", "both"}:
         raise ValueError("Unknown QCD Data/MC selection.")
     dataset, metadata = load_nn_cache(config=config, cache_path=mc_cache_path,
-                                      score_names=["qcd", "ttHZ"], analysis_branches=[MASS])
+                                      score_names=["qcd", "ttHZ"], analysis_branches=[config.regressed_mass_branch])
     weights, qcd, vjets, samples, lumi = _mc_weights(config, dataset, options)
     plot_dir, summary_dir, data_path = _output_paths(config, blinding)
     data = _data_histograms(config, options, edges, blinding, data_path, refresh_data_cache)
-    available = {p.name for p in Path(config.input_location).iterdir() if p.is_dir()}
-    extra = sorted(available - {s["name"] for s in samples} - set(options["data_samples"]))
-    masks = _selection_masks(dataset.scores["ttHZ"], dataset.analysis_columns[MASS], options, blinding)
+    coverage = _mc_coverage(config, samples)
+    masks = _selection_masks(dataset.scores["ttHZ"], dataset.analysis_columns[config.regressed_mass_branch], options, blinding)
     plots, summaries = [], []
     for name, mask in masks.items():
         if (selection == "baseline" and name != "baseline") or (selection == "tthz" and name == "baseline"):
@@ -477,19 +507,18 @@ def run_qcd_data_mc(*, config, mc_cache_path, blinding="sidebands", allow_unblin
             "schema_version": 1, "blinding": blinding, "study": name,
             "selection_label": "Baseline" if name == "baseline" else f"score_ttHZ >= {options['tthz_threshold']:g}",
             "mass_selection_label": mass_label,
+            "mass_branch": config.regressed_mass_branch,
             "mass_selection": f"mass < {blind_low:g} OR mass > {blind_high:g}" if blinding == "sidebands" else "none",
             "qcd_score_cut": None, "flavour_category_selection": None,
-            "baseline": "Pepper V5 process-stage selection, no postproc score or category cuts",
+            "baseline": "Pepper process-stage selection, no postproc score or category cuts",
             "log10_bin_edges": edges.tolist(), "linear_score_bin_edges": (10.0 ** edges).tolist(),
             "reference_thresholds": options["reference_thresholds"], "references_are_cuts": False,
             "data_counts": observed.astype(int).tolist(), "data_error": "sqrt(N), Pepper convention",
             "data_score_quality": data["histograms"][name]["score_quality"],
             **hists, "ratios": ratios,
             "grouping": "QCD_multijet = originating QCD-* / QCD_* samples only; nonQCD = all other configured MC, including W/Z+jets; allMC = nonQCD + QCD_multijet",
-            "included_samples": samples, "available_mc_not_in_cache": extra,
-            "prediction_complete": False,
-            "missing_processes": ["single top", "additional ttV", "ttH non-bb outside configured ttHcc"],
-            "closure_claim": "Preliminary diagnostic of the configured cache; incomplete MC, no closure fit",
+            "included_samples": samples, **coverage,
+            "closure_claim": coverage["mc_coverage_label"] + "; diagnostic only, no closure fit",
             "luminosity_fb": lumi, "mc_weight": "lumi_fb * xsec_fb / gen_sumw * signed stored process weight",
             "weight_provenance": options["weight_provenance"],
             "correction_limitations": options["correction_limitations"],
@@ -499,6 +528,13 @@ def run_qcd_data_mc(*, config, mc_cache_path, blinding="sidebands", allow_unblin
             "data_cache": str(data_path), "data_streams": options["data_samples"],
             "trigger_stream_definition": data["definition"]["trigger"], "overlap_checks": data["overlap_checks"],
         }
+        if blinding == "unblinded" and name == "baseline" and "private_baseline_tight_cut" in options:
+            cut = float(options["private_baseline_tight_cut"])
+            if not 0 < cut <= 1:
+                raise ValueError("Private baseline tight cut must lie in (0, 1].")
+            payload["reference_thresholds"] = [cut]
+            payload["unity_crossings"] = {key: _unity_crossings(edges, result["values"])
+                                          for key, result in ratios.items()}
         suffix = "sidebands_blinded" if blinding == "sidebands" else "unblinded"
         stem = f"qcd_score_data_mc__{name}__{suffix}"
         image_path, json_path = plot_dir / f"{stem}.png", summary_dir / f"{stem}.json"
@@ -509,7 +545,7 @@ def run_qcd_data_mc(*, config, mc_cache_path, blinding="sidebands", allow_unblin
         write_text(text_path, "\n".join([
             payload["selection_label"], mass_label, "No QCD cut; no flavour/postproc category cuts.",
             payload["mc_weight"], f"Luminosity: {lumi:g} fb^-1", payload["weight_provenance"],
-            payload["closure_claim"], "Available MC absent from cache: " + ", ".join(extra),
+            payload["closure_claim"], "Available MC absent from cache: " + ", ".join(coverage["available_mc_not_in_cache"]),
             "bin_low bin_high Data nonQCD QCD allMC Data/nonQCD Data/allMC",
             *[f"{edges[i]:.3f} {edges[i+1]:.3f} {int(observed[i])} "
               f"{hists['nonQCD_MC']['sumw'][i]:.8g} {hists['QCD_multijet']['sumw'][i]:.8g} "

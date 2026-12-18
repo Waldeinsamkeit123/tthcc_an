@@ -380,8 +380,12 @@ def plot_strategy_v3(
     nominal_row: dict[str, Any],
     outpath: Path,
     style: PlotStyle,
+    *,
+    x_label: str | None = None,
 ) -> None:
     fig, ax, plotted = _base_strategy_axes(contour_payload, style)
+    if x_label is not None:
+        ax.set_xlabel(x_label, fontsize=style.label_size)
     color = CONTOUR_REGION_LINE_COLOR
     x_cut = float(nominal_row["x_cut"])
     ax.axvline(

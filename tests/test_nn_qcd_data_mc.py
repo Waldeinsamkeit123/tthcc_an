@@ -16,7 +16,7 @@ from tthcc_an.nn_study.cli import _build_parser, run
 from tthcc_an.nn_study.config import NnSample, load_nn_study_config
 from tthcc_an.nn_study.qcd_data_mc import (
     MASS, _data_histograms, _histogram, _mc_weights, _output_paths, _ratios,
-    _read_data_file, _restrict_private_directory, _selection_masks, _settings, run_qcd_data_mc,
+    _read_data_file, _restrict_private_directory, _selection_masks, _settings, _unity_crossings, run_qcd_data_mc,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -115,6 +115,12 @@ class QcdDataMcTest(unittest.TestCase):
         self.assertEqual(relative[0], 1.5)
         self.assertTrue(np.isnan(ratio[1:3]).all())
         self.assertEqual(ratio[3], 0)
+
+    def test_unity_crossings_use_adjacent_visible_bins(self):
+        edges = np.arange(-7.5, 0)
+        values = [0.5, 1.5, None, 0.8, 1.0, 1.2, 0.0]
+        np.testing.assert_allclose(_unity_crossings(edges, values), [10**-6.5, 1e-3])
+        self.assertEqual(_unity_crossings(edges[:4], [0.5, 0.8, 0.9]), [])
 
     def test_blinding_optin_and_selection_guards(self):
         with self.assertRaisesRegex(ValueError, "requires --allow-unblinded"):

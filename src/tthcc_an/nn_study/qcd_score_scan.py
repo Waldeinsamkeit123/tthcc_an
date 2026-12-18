@@ -152,7 +152,7 @@ def _format_summary(payload: dict[str, Any]) -> str:
             "Working-point distribution:",
             f"  score range: {working_point['score_range'][0]:g} to "
             f"{working_point['score_range'][1]:g}",
-            f"  logarithmic bins: {working_point['bins']}",
+            f"  bins: {working_point['bins']}",
             "  reference threshold: "
             + (
                 "none"
@@ -323,7 +323,7 @@ def _format_summary(payload: dict[str, Any]) -> str:
                 f"  nonpositive count/yield: "
                 f"{logx['score_qcd_nonpositive_event_count']}/"
                 f"{logx['score_qcd_nonpositive_weighted_yield']:.8g}",
-                "  reference lines: 0.05, 0.075, 0.10",
+                "  reference lines: " + ", ".join(f"{cut:g}" for cut in logx["reference_lines"]),
             ]
         )
     return "\n".join(lines) + "\n"
@@ -345,7 +345,9 @@ def run_qcd_score_scan(
     eligible = finite_score & finite_weight
     if not np.any(eligible):
         raise ValueError("QCD-score scan has no finite-score, finite-weight events.")
-    veto_threshold = qcd_veto_threshold(config)
+    auto_veto = config.analysis_regions.auto_veto
+    veto_threshold = settings.reference_threshold if auto_veto else qcd_veto_threshold(config)
+    logx_cut = veto_threshold if auto_veto else _LOGX_CUT_THRESHOLD
 
     base_thresholds = (
         np.linspace(
@@ -381,26 +383,20 @@ def run_qcd_score_scan(
             raise ValueError(
                 f"QCD-score scan group '{group.name}' has zero weighted yield."
             )
-        after_yields: list[float] = []
-        after_counts: list[int] = []
-        efficiencies: list[float] = []
-        for threshold in thresholds:
-            selected = base & (score < threshold)
-            after_yield = float(np.sum(weights[selected]))
-            efficiency = after_yield / before_yield
-            if not -1e-12 <= efficiency <= 1.0 + 1e-12:
-                raise ValueError(
-                    f"QCD-score efficiency outside [0, 1] for group '{group.name}'."
-                )
-            after_yields.append(after_yield)
-            after_counts.append(int(np.sum(selected)))
-            efficiencies.append(float(np.clip(efficiency, 0.0, 1.0)))
+        # Each event starts contributing at the first strictly larger threshold.
+        start = np.searchsorted(thresholds, score[base], side="right")
+        counts = np.bincount(start, minlength=thresholds.size + 1)
+        yields = np.bincount(start, weights=weights[base], minlength=thresholds.size + 1)
+        after_yields = np.cumsum(yields[:-1])
+        efficiencies = after_yields / before_yield
+        if np.any(efficiencies > 1.0 + 1e-10):
+            raise ValueError(f"QCD-score efficiency above 1 for group '{group.name}'.")
         group_results[group.name] = {
             "weighted_yield_before_cut": before_yield,
             "event_count_before_cut": before_count,
-            "weighted_yield_after_cut": after_yields,
-            "event_count_after_cut": after_counts,
-            "weighted_efficiency": efficiencies,
+            "weighted_yield_after_cut": after_yields.tolist(),
+            "event_count_after_cut": np.cumsum(counts[:-1]).tolist(),
+            "weighted_efficiency": np.clip(efficiencies, 0.0, 1.0).tolist(),
         }
 
     tthcc_yields = group_results["ttHcc"]["weighted_yield_after_cut"]
@@ -723,7 +719,13 @@ def run_qcd_score_scan(
             eligible=eligible,
         )
 
-    analysis_region_bins = _qcd_region_visualization_bins(veto_threshold)
+    if auto_veto:
+        # Preserve the fine low-score bins and split a bin if the optimum falls inside it.
+        edges = _qcd_region_visualization_bins(0.10)
+        aligned = np.isclose(edges, veto_threshold, rtol=0, atol=1e-12)
+        analysis_region_bins = np.sort(np.append(edges[~aligned], veto_threshold))
+    else:
+        analysis_region_bins = _qcd_region_visualization_bins(veto_threshold)
     analysis_region_widths = np.diff(analysis_region_bins)
     analysis_region_densities: dict[str, np.ndarray] = {}
     for group in settings.distribution_groups:
@@ -757,8 +759,9 @@ def run_qcd_score_scan(
         plot_paths["logx_distribution"] = (
             qcd_plot_dir / f"qcd_score_distribution__logx{plot_suffix}"
         )
+        tag = f"{logx_cut:g}".replace(".", "p")
         plot_paths["logx_cut_distribution"] = (
-            qcd_plot_dir / f"qcd_score_distribution__logx_cut_0p01{plot_suffix}"
+            qcd_plot_dir / f"qcd_score_distribution__logx_cut_{tag}{plot_suffix}"
         )
     if score_significance is not None:
         plot_paths["significance_s_over_sqrt_s_plus_b"] = qcd_plot_dir / (
@@ -927,17 +930,27 @@ def run_qcd_score_scan(
             histograms=logx_histograms,
             groups=settings.distribution_groups,
             reference_lines=logx_metadata["reference_lines"],
+            working_point=logx_cut if auto_veto else None,
         )
         plot_qcd_working_point_distribution(
             outpath=plot_paths["logx_cut_distribution"],
             bins=logx_bins,
             histograms=logx_histograms,
             groups=settings.distribution_groups,
-            reference_threshold=_LOGX_CUT_THRESHOLD,
+            reference_threshold=logx_cut,
+            cut_label=rf"keep $s_{{\mathrm{{QCD}}}} < {logx_cut:g}$" if auto_veto else None,
+            energy_tev=config.energy_tev if auto_veto else None,
             normalize=True,
             xscale="log",
         )
-    if veto_threshold is None:
+    if auto_veto and veto_threshold == 1.0:
+        plot_qcd_working_point_distribution(
+            outpath=plot_paths["analysis_region_distribution"], bins=working_point_bins,
+            histograms=working_point_shapes, groups=settings.distribution_groups,
+            reference_threshold=veto_threshold, normalize=True, xscale="linear",
+            energy_tev=config.energy_tev, cut_label="keep score_qcd < 1",
+        )
+    elif veto_threshold is None:
         plot_qcd_analysis_region_distribution(
             outpath=plot_paths["analysis_region_distribution"],
             bins=analysis_region_bins,
@@ -1032,6 +1045,7 @@ def run_qcd_score_scan(
             "weighting": "sample_norm * abs(raw event weight)",
             "reference_threshold": settings.reference_threshold,
             "reference_threshold_semantics": (
+                "Mass-inclusive AR ttHcc maximum of S/sqrt(S+B)." if auto_veto else
                 "Visualization setting only; not a selected final working point."
             ),
             "kept_side": (
@@ -1042,7 +1056,7 @@ def run_qcd_score_scan(
             "rejected_side": (
                 "not visualized"
                 if settings.reference_threshold is None
-                else "score_qcd > reference_threshold"
+                else f"score_qcd {'>=' if auto_veto else '>'} reference_threshold"
             ),
             "groups": [
                 {
@@ -1147,15 +1161,17 @@ def run_qcd_score_scan(
         },
         "plots": {name: str(path) for name, path in plot_paths.items()},
     }
+    if auto_veto:
+        payload["ar_ttHcc_best_cut"] = veto_threshold
     if detailed_low_score_scan is not None:
         payload["detailed_low_score_scan"] = detailed_low_score_scan
     if logx_metadata is not None:
         logx_metadata["plot"] = str(plot_paths["logx_distribution"])
         logx_metadata["cut_visualization"] = {
             "plot": str(plot_paths["logx_cut_distribution"]),
-            "threshold": _LOGX_CUT_THRESHOLD,
-            "kept_side": "score_qcd < 0.01",
-            "rejected_side": "score_qcd >= 0.01",
+            "threshold": logx_cut,
+            "kept_side": f"score_qcd < {logx_cut:g}",
+            "rejected_side": f"score_qcd >= {logx_cut:g}",
         }
         payload["logx_distribution"] = logx_metadata
 

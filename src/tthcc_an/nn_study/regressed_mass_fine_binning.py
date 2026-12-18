@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import awkward as ak
@@ -15,16 +16,21 @@ from tthcc_an.config_loader import load_json_maybe_with_comments
 from tthcc_an.nn_study.config import NnStudyConfig
 from tthcc_an.nn_study.dataset import NnDataset, _to_numpy
 from tthcc_an.nn_study.plotting import _save, _setup_style
+from tthcc_an.nn_study.qcd_data_mc import prepare_private_output
 from tthcc_an.nn_study.reporting import write_json, write_text
-from tthcc_an.nn_study.tthz_qcd_discriminant import MASS_BRANCH, _draw_mass_stack, _plot_mass_stack, _process_masks
+from tthcc_an.nn_study.tthz_qcd_discriminant import _draw_mass_stack, _plot_mass_stack, _process_masks
 
 
 def _settings(
     config: NnStudyConfig, *, validate_data: bool = True,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     options = config.regressed_mass_fine_binning
-    if not options.get("enabled") or "0l" not in config.channel.lower():
-        raise ValueError("regressed_mass_fine_binning requires an enabled 0L config.")
+    if not options.get("enabled"):
+        raise ValueError("regressed_mass_fine_binning must be enabled in the study config.")
+    veto_cut = options["veto_cut"] if "veto_score" in options else options["qcd_cut"]
+    if not 0 <= float(veto_cut) <= 1:
+        raise ValueError("Mass veto threshold must be in [0, 1].")
+    options = {**options, "veto_cut": float(veto_cut)}
     cuts = [float(value) for value in options["tthz_cuts"]]
     detailed = [float(value) for value in options["mcstat_detailed_cuts"]]
     if not cuts or cuts != sorted(set(cuts)) or not set(detailed) <= set(cuts):
@@ -50,15 +56,34 @@ def _settings(
     return options, bins, blinded
 
 
-def _data_cache_path(config: NnStudyConfig) -> Path:
+def _mass_data_unblinded(config: NnStudyConfig, override: bool | None) -> bool:
+    mode = config.regressed_mass_fine_binning.get("data_blinding", "sidebands")
+    if mode not in {"sidebands", "unblinded"}:
+        raise ValueError(f"Unknown observed mass blinding mode: {mode}")
+    return mode == "unblinded" if override is None else override
+
+
+def _private_mass_dir(config: NnStudyConfig) -> Path:
+    return config.outdir / "plots" / f"ttHZ_{config.mass_veto_score.name}_discriminant" / "private_unblinded"
+
+
+def _prepare_private_mass_dir(config: NnStudyConfig) -> None:
+    prepare_private_output(_private_mass_dir(config),
+                           {"private_eos_mgm": "root://eoshome-h.cern.ch", **config.qcd_data_mc})
+
+
+def _data_cache_path(config: NnStudyConfig, unblinded: bool | None = None) -> Path:
+    if _mass_data_unblinded(config, unblinded):
+        return _private_mass_dir(config) / "cache" / "prepared_data_mass_unblinded.npz"
     return config.outdir / "cache" / "prepared_data_mass_sidebands.npz"
 
 
 def _data_cache_definition(config: NnStudyConfig, options: dict[str, Any], bins: np.ndarray) -> dict[str, Any]:
     trigger_config = load_json_maybe_with_comments(options["data_trigger_config"])
     return {
+        **({"mass_branch": config.regressed_mass_branch} if "mass_branch" in options else {}),
         "source": "real 2024 Pepper-selected data",
-        "input_location": config.input_location,
+        "input_location": config.data_input_location,
         "data_samples": options["data_samples"],
         "max_files_per_sample": config.max_files_per_sample,
         "dataset_trigger_order": trigger_config["dataset_trigger_order"],
@@ -66,7 +91,8 @@ def _data_cache_definition(config: NnStudyConfig, options: dict[str, Any], bins:
             name: trigger_config["dataset_trigger_map"][name]
             for name in options["data_samples"]
         },
-        "qcd_cut": float(options["qcd_cut"]),
+        **({"veto_score": config.mass_veto_score.branch, "veto_cut": options["veto_cut"]}
+           if "veto_score" in options else {"qcd_cut": float(options["qcd_cut"])}),
         "tthz_cuts": [float(value) for value in options["tthz_cuts"]],
         "mass_edges": bins.tolist(),
         "blind_mass_range": [float(value) for value in options["blind_mass_range"]],
@@ -76,33 +102,80 @@ def _data_cache_definition(config: NnStudyConfig, options: dict[str, Any], bins:
 def _unblinded_data_histograms(
     score_qcd: np.ndarray, score_tthz: np.ndarray, mass: np.ndarray,
     *, qcd_cut: float, cuts: list[float], bins: np.ndarray,
-    blind_range: tuple[float, float],
+    blind_range: tuple[float, float] | None,
 ) -> np.ndarray:
-    low, high = blind_range
     valid = (np.isfinite(score_qcd) & np.isfinite(score_tthz) & np.isfinite(mass)
-             & (score_qcd < qcd_cut) & ((mass < low) | (mass > high)))
+             & (score_qcd < qcd_cut))
+    if blind_range is not None:
+        low, high = blind_range
+        valid &= (mass < low) | (mass > high)
     return np.asarray([
         np.histogram(mass[valid & (score_tthz > cut)], bins=bins)[0]
         for cut in cuts
     ], dtype=np.float64)
 
 
-def prepare_data_cache(config: NnStudyConfig, *, force: bool = False) -> dict[str, Any]:
+def prepare_data_cache(config: NnStudyConfig, *, force: bool = False, unblinded: bool | None = None) -> dict[str, Any]:
     options, bins, blinded = _settings(config)
-    path = _data_cache_path(config)
-    if path.exists() and not force:
-        load_data_cache(config)
-        return {"operation": "prepare-data-cache", "cache_reused": True,
-                "cache_path": str(path), "data_samples": options["data_samples"]}
-    counts = np.zeros((len(options["tthz_cuts"]), len(bins) - 1), dtype=np.float64)
+    unblinded = _mass_data_unblinded(config, unblinded)
+    alternate = config.additional_mass_config()
+    variants = [config] if alternate is None else [config, alternate]
+    results = {}
+    counts = {}
+    for variant in variants:
+        branch = variant.regressed_mass_branch
+        if unblinded:
+            _prepare_private_mass_dir(variant)
+        path = _data_cache_path(variant, unblinded)
+        reuse = path.exists() and not force
+        results[branch] = {"operation": "prepare-data-cache", "cache_reused": reuse,
+                           "data_blinding": "unblinded" if unblinded else "sidebands",
+                           "cache_path": str(path), "data_samples": options["data_samples"]}
+        if reuse:
+            load_data_cache(variant, unblinded=unblinded)
+        else:
+            counts[branch] = np.zeros((len(options["tthz_cuts"]), len(bins) - 1), dtype=float)
+    if counts:
+        processed = _fill_data_mass_histograms(config, options, bins, counts, unblinded)
+        for variant in variants:
+            branch = variant.regressed_mass_branch
+            if branch not in counts:
+                continue
+            if not unblinded:
+                counts[branch][:, blinded] = np.nan
+            path = Path(results[branch]["cache_path"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as temporary:
+                try:
+                    definition = _data_cache_definition(variant, variant.regressed_mass_fine_binning, bins)
+                    if unblinded:
+                        definition["blind_mass_range"] = None
+                    np.savez_compressed(temporary, counts=counts[branch], definition=json.dumps(definition, sort_keys=True))
+                    temporary.flush()
+                    Path(temporary.name).replace(path)
+                finally:
+                    Path(temporary.name).unlink(missing_ok=True)
+            results[branch]["files_processed"] = processed
+    result = results[config.regressed_mass_branch]
+    if alternate is not None:
+        result["additional_mass_study"] = results[alternate.regressed_mass_branch]
+    return result
+
+
+def _fill_data_mass_histograms(config, options, bins, counts, unblinded):
+    """Fill all requested mass definitions during one traversal of the data streams."""
+    veto_branch = config.mass_veto_score.branch
+    blind_range = None if unblinded else tuple(options["blind_mass_range"])
     processed_files = 0
     for sample in options["data_samples"]:
-        files = sorted((Path(config.input_location) / sample).glob("*.root"))
-        if not files:
-            raise FileNotFoundError(f"No real-data ROOT files for {sample}.")
+        files = config.data_files(sample)
         if config.max_files_per_sample is not None:
             files = files[:config.max_files_per_sample]
-        for filename in files:
+        mode = "unblinded" if unblinded else "sideband"
+        print(f"Preparing {mode} mass histograms: {sample}, {len(files)} files", flush=True)
+        for index, filename in enumerate(files):
+            if index and index % 1000 == 0:
+                print(f"  {sample}: {index}/{len(files)} files checked", flush=True)
             with uproot.open(filename) as root_file:
                 if config.tree_name not in root_file:
                     continue
@@ -112,7 +185,7 @@ def prepare_data_cache(config: NnStudyConfig, *, force: bool = False) -> dict[st
                         or "HasTargetFatJet" not in str(root_file["Cutnames"])):
                     raise ValueError(f"Data provenance/trigger selection not verified: {filename}")
                 tree = root_file[config.tree_name]
-                branches = ["score_qcd", "score_ttHZ", MASS_BRANCH, config.weight_branch]
+                branches = [veto_branch, "score_ttHZ", config.weight_branch, *counts]
                 missing = set(branches) - set(tree.keys())
                 if missing:
                     raise KeyError(f"Missing data branches in {filename}: {sorted(missing)}")
@@ -121,39 +194,33 @@ def prepare_data_cache(config: NnStudyConfig, *, force: bool = False) -> dict[st
                     data_weights = np.asarray(ak.to_numpy(arrays[config.weight_branch]))
                     if not np.all(data_weights == 1):
                         raise ValueError(f"Real data must have unit event weights: {filename}")
-                    counts += _unblinded_data_histograms(
-                        np.asarray(ak.to_numpy(arrays["score_qcd"]), dtype=np.float64),
-                        np.asarray(ak.to_numpy(arrays["score_ttHZ"]), dtype=np.float64),
-                        _to_numpy(arrays[MASS_BRANCH], flatten_first=True),
-                        qcd_cut=float(options["qcd_cut"]),
-                        cuts=[float(value) for value in options["tthz_cuts"]],
-                        bins=bins,
-                        blind_range=tuple(map(float, options["blind_mass_range"])),
-                    )
+                    veto = np.asarray(ak.to_numpy(arrays[veto_branch]), dtype=float)
+                    tthz = np.asarray(ak.to_numpy(arrays["score_ttHZ"]), dtype=float)
+                    for branch, values in counts.items():
+                        values += _unblinded_data_histograms(
+                            veto, tthz, _to_numpy(arrays[branch], flatten_first=True),
+                            qcd_cut=options["veto_cut"], cuts=options["tthz_cuts"], bins=bins,
+                            blind_range=blind_range,
+                        )
     if processed_files == 0:
         raise ValueError("No real-data Events trees were processed.")
-    counts[:, blinded] = np.nan
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp.npz")
-    np.savez_compressed(
-        temporary, counts=counts,
-        definition=json.dumps(_data_cache_definition(config, options, bins), sort_keys=True),
-    )
-    temporary.replace(path)
-    return {"operation": "prepare-data-cache", "cache_reused": False,
-            "cache_path": str(path), "data_samples": options["data_samples"],
-            "files_processed": processed_files}
+    return processed_files
 
 
-def load_data_cache(config: NnStudyConfig) -> np.ndarray:
+def load_data_cache(config: NnStudyConfig, *, unblinded: bool | None = None) -> np.ndarray:
     options, bins, blinded = _settings(config)
-    path = _data_cache_path(config)
+    unblinded = _mass_data_unblinded(config, unblinded)
+    path = _data_cache_path(config, unblinded)
     if not path.exists():
         raise FileNotFoundError(f"Missing real-data cache: {path}. Run --prepare-data-cache first.")
     with np.load(path, allow_pickle=False) as payload:
         definition = json.loads(str(payload["definition"].item()))
         counts = np.asarray(payload["counts"], dtype=np.float64)
-    if definition != _data_cache_definition(config, options, bins):
+    expected = _data_cache_definition(config, options, bins)
+    if unblinded:
+        expected["blind_mass_range"] = None
+        blinded[:] = False
+    if definition != expected:
         raise ValueError("Real-data cache settings changed; rerun --prepare-data-cache --force.")
     if (counts.shape != (len(options["tthz_cuts"]), len(bins) - 1)
             or not np.all(np.isnan(counts[:, blinded]))
@@ -168,14 +235,14 @@ def _mc_histograms(
     options: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[str], dict[float, dict[str, dict[str, np.ndarray]]]]:
     groups, unavailable = _process_masks(config, dataset)
-    mass = np.asarray(dataset.analysis_columns[MASS_BRANCH], dtype=np.float64)
-    qcd = np.asarray(dataset.scores["qcd"], dtype=np.float64)
+    mass = np.asarray(dataset.analysis_columns[config.regressed_mass_branch], dtype=np.float64)
+    qcd = np.asarray(dataset.scores[options.get("veto_score", "qcd")], dtype=np.float64)
     tthz = np.asarray(dataset.scores["ttHZ"], dtype=np.float64)
     weights = np.asarray(dataset.analysis_weight, dtype=np.float64)
     baseline = (np.isfinite(mass) & np.isfinite(qcd) & np.isfinite(tthz)
                 & np.isfinite(weights) & (weights >= 0)
                 & (mass >= bins[0]) & (mass <= bins[-1])
-                & (qcd < float(options["qcd_cut"])))
+                & (qcd < float(options.get("veto_cut", options.get("qcd_cut")))))
     by_cut: dict[float, dict[str, dict[str, np.ndarray]]] = {}
     for cut in map(float, options["tthz_cuts"]):
         selected = baseline & (tthz > cut)
@@ -241,7 +308,7 @@ def _plot_data_mc(
     processes: dict[str, dict[str, np.ndarray]], data: np.ndarray,
     blinded: np.ndarray, blind_range: tuple[float, float],
     config: NnStudyConfig, qcd_cut: float, tthz_cut: float,
-    ratio_limits: tuple[float, float],
+    ratio_limits: tuple[float, float], veto_label: str = "QCD",
 ) -> None:
     _setup_style()
     plt.style.use(hep.style.CMS)
@@ -274,16 +341,18 @@ def _plot_data_mc(
                       yerr=data_error[valid_data], fmt="o", color="black",
                       markersize=3.5, capsize=1.5, linestyle="none", zorder=7)
     for axis in (ax, ratio_ax):
-        axis.axvspan(*blind_range, color="gray", alpha=0.12, zorder=5)
+        if np.any(blinded):
+            axis.axvspan(*blind_range, color="gray", alpha=0.12, zorder=5)
         axis.set_xlim(float(bins[0]), float(bins[-1]))
-    ax.text(sum(blind_range) / 2, 0.84, "Blinded",
-            transform=ax.get_xaxis_transform(), ha="center", fontsize=9)
+    if np.any(blinded):
+        ax.text(sum(blind_range) / 2, 0.84, "Blinded",
+                transform=ax.get_xaxis_transform(), ha="center", fontsize=9)
     ax.set_ylim(0, 1.8 * max(float(np.max(overlay)), float(np.nanmax(data)), 1.0))
     ax.set_ylabel("Events")
     ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
     ax.yaxis.get_offset_text().set_x(-0.09)
     ax.text(0.02, 0.97, config.plot_options.get("study_label", "0L V4") + " diagnostic\n"
-            f"$s_{{QCD}}<{qcd_cut:.3f}$, $s_{{ttHZ}}>{tthz_cut:.2f}$",
+            f"$s_{{{veto_label}}}<{qcd_cut:.3f}$, $s_{{ttHZ}}>{tthz_cut:.2f}$",
             transform=ax.transAxes, va="top", fontsize="small")
     ax.legend(frameon=False, ncol=2, fontsize=7.5, loc="upper right",
               borderpad=0.1, columnspacing=0.2, labelspacing=0.1, handlelength=1.0)
@@ -296,7 +365,7 @@ def _plot_data_mc(
         upper = max(upper, float(np.max(ratio[stable] + data_error[stable])) + 0.1)
     ratio_ax.set_ylim(max(0, lower), upper)
     ratio_ax.set_ylabel("Data / Pred.")
-    ratio_ax.set_xlabel("Target FatJet regressed mass (generic) (GeV)")
+    ratio_ax.set_xlabel(config.regressed_mass_label)
     fig.subplots_adjust(left=0.14, right=0.97, top=0.89, bottom=0.10, hspace=0.05)
     _save(fig, path)
 
@@ -305,7 +374,7 @@ def _plot_mcstat_heatmap(
     path: Path, bins: np.ndarray, groups: list[dict[str, Any]],
     processes: dict[str, dict[str, np.ndarray]],
     config: NnStudyConfig, qcd_cut: float, threshold: float,
-    blind_range: tuple[float, float],
+    blind_range: tuple[float, float], veto_label: str = "QCD",
 ) -> None:
     relative = np.full((len(groups), len(bins) - 1), np.nan, dtype=np.float64)
     for row, group in enumerate(groups):
@@ -329,10 +398,10 @@ def _plot_mcstat_heatmap(
     for boundary in blind_range:
         ax.axvline(np.searchsorted(bins, boundary) - 0.5,
                    color="black", linestyle="--", linewidth=0.8, alpha=0.7)
-    ax.set_xlabel("Target FatJet regressed mass (generic) (GeV)")
+    ax.set_xlabel(config.regressed_mass_label)
     ax.set_ylabel("MC process")
     fig.suptitle(
-        f"MC stat. per process: $s_{{QCD}}<{qcd_cut:g}$, "
+        f"MC stat. per process: $s_{{{veto_label}}}<{qcd_cut:g}$, "
         f"$s_{{ttHZ}}>{threshold:.2f}$",
         y=0.97,
         fontsize=18,
@@ -356,16 +425,19 @@ def _format_mcstat_summary(payload: dict[str, Any], study_label: str = "0L V4") 
         "Real data: " + " + ".join(payload["dataset_trigger_order"])
         + "; Pepper trigger priority " + " > ".join(payload["dataset_trigger_order"]),
         "Weight: sample_norm * abs(weight); MC stat. = sqrt(sum w^2)",
-        "Observed data in " + "-".join(f"{mass:g}" for mass in payload["blind_mass_range_gev"])
-        + " GeV: blinded and not reported",
+        ("Observed data included across the plotted mass range." if payload["blind_mass_range_gev"] is None
+         else "Observed data in " + "-".join(f"{mass:g}" for mass in payload["blind_mass_range_gev"])
+         + " GeV: blinded and not reported"),
         "Unavailable MC groups: " + ", ".join(payload["unavailable_mc_groups"]),
     ]
     if payload["data_source"] is None:
         lines[1] = "Real data: not loaded (MC-only study)."
         lines[3] = "Observed data yields: not reported (MC-only study)."
+    veto_branch = payload.get("veto_score", "score_qcd")
+    veto_cut = payload.get("veto_cut", payload.get("qcd_cut"))
     for cut, result in payload["thresholds"].items():
-        lines.append(f"\nscore_qcd < {payload['qcd_cut']:g}, score_ttHZ > {cut}")
-        for sideband, side in result["data_sidebands"].items():
+        lines.append(f"\n{veto_branch} < {veto_cut:g}, score_ttHZ > {cut}")
+        for sideband, side in result.get("data_regions", result.get("data_sidebands", {})).items():
             lines.append(f"  {sideband}: N_data={side['N_data']}, "
                          f"N_MC={side['N_MC']:.6g}, Data/MC={number(side['Data_over_MC'])}")
         for region in payload["regions"]:
@@ -400,24 +472,33 @@ def _format_mcstat_summary(payload: dict[str, Any], study_label: str = "0L V4") 
 def run_regressed_mass_fine_binning(
     *, config: NnStudyConfig, dataset: NnDataset,
     plot_dir: Path, summary_dir: Path, plot_suffix: str,
-    include_data: bool = True,
+    include_data: bool = True, unblinded: bool | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     if plot_suffix != ".png":
         raise ValueError("regressed-mass-fine-binning requires PNG output.")
     options, bins, blinded = _settings(config, validate_data=include_data)
-    data_counts = load_data_cache(config) if include_data else None
+    unblinded = include_data and _mass_data_unblinded(config, unblinded)
+    if unblinded:
+        _prepare_private_mass_dir(config)
+    data_counts = load_data_cache(config, unblinded=unblinded) if include_data else None
     groups, unavailable, by_cut = _mc_histograms(config, dataset, bins, options)
     blind_low, blind_high = map(float, options["blind_mass_range"])
+    window_name = "signal_window" if unblinded else "blinded_window"
     regions = {
         "full": np.ones(len(bins) - 1, dtype=bool),
         "lower_sideband": bins[1:] <= blind_low,
-        "blinded_window": blinded,
+        window_name: blinded,
         "upper_sideband": bins[:-1] >= blind_high,
     }
     signal_names = {"ttHcc", "ttHbb", "ttZqq", "ttZcc", "ttZbb"}
-    qcd_cut = float(options["qcd_cut"])
+    qcd_cut = float(options["veto_cut"])
     qcd_tag = f"{qcd_cut:g}".replace(".", "p")
-    output_dir = plot_dir / "ttHZ_qcd_discriminant"
+    veto = config.mass_veto_score
+    output_dir = plot_dir / f"ttHZ_{veto.name}_discriminant"
+    if unblinded:
+        output_dir = _private_mass_dir(config)
+        summary_dir = output_dir / "summaries"
+    data_mask = np.zeros_like(blinded) if unblinded else blinded
     plots: list[str] = []
     thresholds: dict[str, Any] = {}
     rankings: dict[str, Any] = {}
@@ -425,18 +506,20 @@ def run_regressed_mass_fine_binning(
         processes = by_cut[cut]
         tag = f"0p{int(round(cut * 100)):02d}"
         suffix = "data_blinded" if include_data else "stack"
-        path = output_dir / f"regressed_mass__qcd_lt_{qcd_tag}__ttHZ_gt_{tag}__{suffix}.png"
+        if unblinded:
+            suffix = "data_unblinded"
+        path = output_dir / f"regressed_mass__{veto.name}_lt_{qcd_tag}__ttHZ_gt_{tag}__{suffix}.png"
         if data_counts is not None:
             _plot_data_mc(
-                path, bins, groups, processes, data_counts[cut_index], blinded,
+                path, bins, groups, processes, data_counts[cut_index], data_mask,
                 (blind_low, blind_high), config, qcd_cut, cut,
-                tuple(map(float, options["ratio_ylim"])),
+                tuple(map(float, options["ratio_ylim"])), veto_label=config.mass_veto_label,
             )
         else:
             _plot_mass_stack(
                 path, bins, groups,
                 {name: entry["sumw"] for name, entry in processes.items()}, config, cut,
-                qcd_cut=qcd_cut,
+                qcd_cut=qcd_cut, veto_label=config.mass_veto_label, mass_label=config.regressed_mass_label,
                 variance=np.sum([entry["sumw2"] for entry in processes.values()], axis=0),
             )
         plots.append(str(path))
@@ -459,7 +542,8 @@ def run_regressed_mass_fine_binning(
             for group in groups
         }
         sidebands = {}
-        for name in (("lower_sideband", "upper_sideband") if include_data else ()):
+        data_regions = regions.keys() if unblinded else ("lower_sideband", "upper_sideband")
+        for name in (data_regions if include_data else ()):
             mask = regions[name]
             observed = int(np.sum(data_counts[cut_index, mask]))
             expected = float(np.sum(total["sumw"][mask]))
@@ -468,18 +552,18 @@ def run_regressed_mass_fine_binning(
                 "Data_over_MC": observed / expected if expected > 0 else None,
             }
         thresholds[f"{cut:.2f}"] = {
-            "selection": f"score_qcd < {float(options['qcd_cut']):g} AND score_ttHZ > {cut:.2f}",
+            "selection": f"{veto.branch} < {qcd_cut:g} AND score_ttHZ > {cut:.2f}",
             "total_mc": {name: _region_metrics(total, mask) for name, mask in regions.items()},
             "processes": process_metrics,
-            "data_sidebands": sidebands,
+            ("data_regions" if unblinded else "data_sidebands"): sidebands,
         }
         if cut in map(float, options["mcstat_detailed_cuts"]):
-            heatmap = output_dir / f"mcstat_relative__qcd_lt_{qcd_tag}__ttHZ_gt_{tag}.png"
+            heatmap = output_dir / f"mcstat_relative__{veto.name}_lt_{qcd_tag}__ttHZ_gt_{tag}.png"
             _plot_mcstat_heatmap(heatmap, bins, groups, processes, config, qcd_cut, cut,
-                                 (blind_low, blind_high))
+                                 (blind_low, blind_high), veto_label=config.mass_veto_label)
             plots.append(str(heatmap))
             rankings[f"{cut:.2f}"] = {}
-            for region in ("full", "blinded_window"):
+            for region in ("full", window_name):
                 backgrounds = [
                     {"name": name, **entry["regions"][region]}
                     for name, entry in process_metrics.items()
@@ -493,14 +577,16 @@ def run_regressed_mass_fine_binning(
     payload = {
         "schema_version": 1,
         "weighting": "sample_norm * abs(weight)",
-        "data_source": "real 2024 Pepper-selected ParkingHH and JetMET; no pseudodata" if include_data else None,
+        "mass_branch": config.regressed_mass_branch,
+        "data_source": "real 2024 Pepper-selected " + " and ".join(options["data_samples"]) + "; no pseudodata" if include_data else None,
         "dataset_trigger_order": options["data_samples"],
-        "data_cache": str(_data_cache_path(config)) if include_data else None,
-        "qcd_cut": qcd_cut,
+        "data_cache": str(_data_cache_path(config, unblinded)) if include_data else None,
+        **({"veto_score": veto.branch, "veto_cut": qcd_cut} if "veto_score" in options
+           else {"qcd_cut": qcd_cut}),
         "mass_bin_edges_gev": bins.tolist(),
-        "blind_mass_range_gev": [blind_low, blind_high],
-        "observed_data_in_blinded_window_reported": False,
-        "observed_data_blind_rule": f"{blind_low:g} <= mass <= {blind_high:g} GeV",
+        "blind_mass_range_gev": None if unblinded else [blind_low, blind_high],
+        "observed_data_in_blinded_window_reported": unblinded,
+        "observed_data_blind_rule": None if unblinded else f"{blind_low:g} <= mass <= {blind_high:g} GeV",
         "data_error": "sqrt(N_data), matching Pepper make_plots.py" if include_data else None,
         "mc_stat": "sqrt(sum of per-event analysis_weight squared)",
         "ratio": "unblinded N_data / total stacked MC (nominal signals included)" if include_data else None,
@@ -508,7 +594,7 @@ def run_regressed_mass_fine_binning(
         "regions": {
             "full": [float(bins[0]), float(bins[-1])],
             "lower_sideband": [float(bins[0]), blind_low],
-            "blinded_window": [blind_low, blind_high],
+            window_name: [blind_low, blind_high],
             "upper_sideband": [blind_high, float(bins[-1])],
         },
         "unavailable_mc_groups": unavailable,
@@ -521,4 +607,7 @@ def run_regressed_mass_fine_binning(
     write_text(summary_dir / f"{summary_name}.txt", _format_mcstat_summary(
         payload, config.plot_options.get("study_label", "0L V4")
     ))
+    if unblinded:
+        # Keep observed yields out of the shared top-level study summary.
+        return plots, {"private_summary": str(summary_dir / f"{summary_name}.json")}
     return plots, payload
